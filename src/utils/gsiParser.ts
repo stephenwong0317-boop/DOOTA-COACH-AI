@@ -1,5 +1,11 @@
 import { HERO_CATALOG } from "../data/dotaKnowledge";
-import type { DangerWarning, EnemyHeroLive, LiveMatchState, RolePosition, Side } from "../types/dota";
+import type {
+  DangerWarning,
+  EnemyHeroLive,
+  LiveMatchState,
+  RolePosition,
+  Side,
+} from "../types/dota";
 import { estimateBuybackCost } from "./timers";
 
 function formatHeroNameFromInternal(raw: string): string {
@@ -11,8 +17,18 @@ function formatHeroNameFromInternal(raw: string): string {
     .join(" ");
 }
 
-function buildRecommendedItems(heroName: string, enemyNames: string[]) {
-  const entry = HERO_CATALOG.find((h) => h.name.toLowerCase() === heroName.toLowerCase()) || HERO_CATALOG[0];
+function findHeroCatalogEntry(heroName: string) {
+  const normalized = heroName.trim().toLowerCase();
+  if (!normalized) return null;
+  return HERO_CATALOG.find((h) => h.name.toLowerCase() === normalized) || null;
+}
+
+function buildRecommendedItems(heroName: string, enemyNames: string[], allowFallback = false) {
+  const entry = findHeroCatalogEntry(heroName) || (allowFallback ? HERO_CATALOG[0] : null);
+  if (!entry) {
+    return [];
+  }
+
   const core = entry.coreItems.slice(0, 3).map((ci) => ({
     item: ci.item,
     timing: ci.timing,
@@ -20,9 +36,26 @@ function buildRecommendedItems(heroName: string, enemyNames: string[]) {
     priority: "Core" as const,
   }));
 
+  if (enemyNames.length === 0) {
+    const firstSit = entry.situationalItems[0];
+    return firstSit
+      ? [
+          ...core,
+          {
+            item: firstSit.item,
+            timing: "28:00",
+            reason: firstSit.reason,
+            priority: "Situational" as const,
+          },
+        ]
+      : core;
+  }
+
   const lowerEnemies = enemyNames.map((n) => n.toLowerCase());
   const needsMkb = lowerEnemies.some((e) => e.includes("phantom") || e.includes("windranger"));
-  const needsBkb = lowerEnemies.some((e) => e.includes("lion") || e.includes("puck") || e.includes("axe"));
+  const needsBkb = lowerEnemies.some(
+    (e) => e.includes("lion") || e.includes("puck") || e.includes("axe")
+  );
 
   const situational = needsMkb
     ? {
@@ -48,37 +81,63 @@ function buildRecommendedItems(heroName: string, enemyNames: string[]) {
   return [...core, situational];
 }
 
+export function detectDemoHeroMode(map: Record<string, unknown> | undefined): boolean {
+  if (!map) return false;
+  const mapName = typeof map.name === "string" ? map.name.trim().toLowerCase() : "";
+  const customGameName =
+    typeof map.customgamename === "string" ? map.customgamename.trim().toLowerCase() : "";
+
+  return (
+    mapName === "hero_demo_main" ||
+    mapName.includes("hero_demo") ||
+    customGameName === "hero_demo" ||
+    customGameName.includes("hero_demo")
+  );
+}
+
 export function computeWarnings(state: LiveMatchState): DangerWarning[] {
   const warnings: DangerWarning[] = [];
-  const missingEnemies = state.enemies.filter((e) => e.alive && e.missing);
-  const missingLong = missingEnemies.filter((e) => e.missingSec >= 10);
 
-  if (missingEnemies.length >= 3) {
-    warnings.push({
-      id: "warn-3-missing",
-      severity: "high",
-      title: `${missingEnemies.length} enemies missing`,
-      detail: `Off map: ${missingEnemies.map((e) => e.name).join(", ")}. Pull back to safe highground or tower.`,
-      voiceCue: "threeMissing",
-    });
-  } else if (missingLong.length >= 2) {
-    warnings.push({
-      id: "warn-2-missing",
-      severity: "medium",
-      title: `${missingLong.length} enemies hidden > 10s`,
-      detail: `Possible smoke rotation through river. Stay near sentry vision.`,
-      voiceCue: "smokeCare",
-    });
+  // Never emit enemy missing, smoke, or fake combat warnings in Demo Hero mode
+  // or when real enemy visibility/roster telemetry is unavailable.
+  const canEvaluateEnemies =
+    !state.isDemoMode && state.enemyDataAvailable && state.enemies.length > 0;
+
+  if (canEvaluateEnemies) {
+    const missingEnemies = state.enemies.filter((e) => e.alive && e.missing);
+    const missingLong = missingEnemies.filter((e) => e.missingSec >= 10);
+
+    if (missingEnemies.length >= 3) {
+      warnings.push({
+        id: "warn-3-missing",
+        severity: "high",
+        title: `${missingEnemies.length} enemies missing`,
+        detail: `Off map: ${missingEnemies.map((e) => e.name).join(", ")}. Pull back to safe highground or tower.`,
+        voiceCue: "threeMissing",
+      });
+    } else if (missingLong.length >= 2) {
+      warnings.push({
+        id: "warn-2-missing",
+        severity: "medium",
+        title: `${missingLong.length} enemies hidden > 10s`,
+        detail: "Possible smoke rotation through river. Stay near sentry vision.",
+        voiceCue: "smokeCare",
+      });
+    }
+
+    const hpPct = state.maxHp > 0 ? state.hp / state.maxHp : 1;
+    if (hpPct < 0.42 && missingEnemies.length >= 1) {
+      warnings.push({
+        id: "warn-low-hp",
+        severity: "high",
+        title: `Low HP (${Math.round(hpPct * 100)}%) in ${state.playerZone || "lane"}`,
+        detail: "Reset with salve/tango or TP to shrine before enemy initiators show.",
+      });
+    }
   }
 
-  const hpPct = state.maxHp > 0 ? state.hp / state.maxHp : 1;
-  if (hpPct < 0.42 && missingEnemies.length >= 1) {
-    warnings.push({
-      id: "warn-low-hp",
-      severity: "high",
-      title: `Low HP (${Math.round(hpPct * 100)}%) in ${state.playerZone}`,
-      detail: "Reset with salve/tango or TP to shrine before enemy initiators show.",
-    });
+  if (state.isDemoMode) {
+    return warnings;
   }
 
   if (state.roshanDeathTimeSec !== null) {
@@ -119,6 +178,7 @@ export function createSimulatedState(role: RolePosition = "Pos 1 Carry"): LiveMa
       ? HERO_CATALOG.find((h) => h.id === "crystal_maiden")!
       : HERO_CATALOG.find((h) => h.id === "juggernaut")!;
 
+  // Explicitly labeled preview/simulation enemy data — NEVER used in live GSI mode.
   const enemies: EnemyHeroLive[] = [
     {
       id: "phantom_assassin",
@@ -196,6 +256,11 @@ export function createSimulatedState(role: RolePosition = "Pos 1 Carry"): LiveMa
     source: "simulation",
     gameTimeSec: 1412, // 23:32
     mapState: "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS",
+    mapName: "simulation_preview",
+    customGameName: "",
+    isDemoMode: false,
+    enemyDataAvailable: true,
+    enemyInfoMessage: null,
     heroName: defaultHero.name,
     heroLevel: 16,
     side: "Radiant",
@@ -233,11 +298,12 @@ export function createSimulatedState(role: RolePosition = "Pos 1 Carry"): LiveMa
     nextTalent: defaultHero.talents.lvl15,
     recommendedItems: buildRecommendedItems(
       defaultHero.name,
-      enemies.map((e) => e.name)
+      enemies.map((e) => e.name),
+      true
     ),
     warnings: [],
     voiceLog: [
-      { id: "v-init", timeSec: 1412, text: "Three missing, care. Aegis active for 1m 28s." },
+      { id: "v-init", timeSec: 1412, text: "Simulation preview active." },
     ],
     events: [
       { timeSec: 1200, type: "objective", text: "Roshan slain by Radiant (Aegis active)" },
@@ -251,6 +317,8 @@ export function createSimulatedState(role: RolePosition = "Pos 1 Carry"): LiveMa
 }
 
 export function tickSimulation(prev: LiveMatchState): LiveMatchState {
+  if (prev.source !== "simulation") return prev;
+
   const nextTime = prev.gameTimeSec + 1;
   const isFarmTick = nextTime % 6 === 0;
   const addedGold = isFarmTick ? 58 : 2;
@@ -305,36 +373,129 @@ export function tickSimulation(prev: LiveMatchState): LiveMatchState {
   return next;
 }
 
+function createCleanGsiBase(): LiveMatchState {
+  return {
+    source: "gsi",
+    gameTimeSec: 0,
+    mapState: "",
+    mapName: "",
+    customGameName: "",
+    isDemoMode: false,
+    enemyDataAvailable: false,
+    enemyInfoMessage: "Enemy information unavailable",
+    heroName: "Unknown Hero",
+    heroLevel: 0,
+    side: "Radiant",
+    hp: 0,
+    maxHp: 0,
+    mana: 0,
+    maxMana: 0,
+    gold: 0,
+    netWorth: 0,
+    kills: 0,
+    deaths: 0,
+    assists: 0,
+    lastHits: 0,
+    denies: 0,
+    gpm: 0,
+    xpm: 0,
+    wardScore: 0,
+    roshanStatus: "alive",
+    roshanDeathTimeSec: null,
+    aegisExpireTimeSec: null,
+    tormentorDeathTimeSec: null,
+    glyphCooldownSec: 0,
+    scanCharges: 0,
+    scanCooldownSec: 0,
+    enemyGlyphReady: true,
+    enemyGlyphCooldownSec: 0,
+    buybackReady: true,
+    buybackCooldownSec: 0,
+    buybackCost: 0,
+    playerZone: "Unknown",
+    activeWardIds: [],
+    enemies: [],
+    currentItems: [],
+    skillBuildStep: "Not available for this hero yet",
+    nextTalent: "—",
+    recommendedItems: [],
+    warnings: [],
+    voiceLog: [],
+    events: [],
+  };
+}
+
+function hasUsableEnemyVisibilityData(
+  payload: Record<string, unknown>,
+  isDemoMode: boolean
+): boolean {
+  if (isDemoMode) return false;
+  // Standard player-perspective Valve GSI never exposes live enemy fog-of-war visibility.
+  // Only return true if a spectator/custom payload explicitly supplies enemy roster visibility.
+  const allPlayers = payload.allplayers;
+  if (!allPlayers || typeof allPlayers !== "object" || Array.isArray(allPlayers)) {
+    return false;
+  }
+  return false;
+}
+
 export function parseValveGsiPayload(
   payload: Record<string, unknown>,
   previous: LiveMatchState
 ): LiveMatchState {
+  // Never inherit simulation/mock state when switching to actual Valve GSI telemetry.
+  const base = previous.source === "gsi" ? previous : createCleanGsiBase();
+
   const map = (payload.map as Record<string, unknown> | undefined) || {};
   const player = (payload.player as Record<string, unknown> | undefined) || {};
   const hero = (payload.hero as Record<string, unknown> | undefined) || {};
   const items = (payload.items as Record<string, unknown> | undefined) || {};
 
+  const mapName = typeof map.name === "string" ? map.name : base.mapName;
+  const customGameName =
+    typeof map.customgamename === "string" ? map.customgamename : base.customGameName;
+  const isDemoMode = detectDemoHeroMode({ name: mapName, customgamename: customGameName });
+
+  const enemyDataAvailable = hasUsableEnemyVisibilityData(payload, isDemoMode);
+  const enemies: EnemyHeroLive[] = enemyDataAvailable ? base.enemies : [];
+  const enemyInfoMessage = isDemoMode
+    ? "Enemy information unavailable (Demo Hero mode)"
+    : enemyDataAvailable
+    ? null
+    : "Enemy information unavailable";
+
   const clockTime =
-    typeof map.clock_time === "number" ? map.clock_time : previous.gameTimeSec;
+    typeof map.clock_time === "number"
+      ? map.clock_time
+      : typeof map.game_time === "number"
+      ? map.game_time
+      : base.gameTimeSec;
+
   const heroNameRaw = typeof hero.name === "string" ? hero.name : "";
-  const heroName = heroNameRaw ? formatHeroNameFromInternal(heroNameRaw) : previous.heroName;
+  const heroName = heroNameRaw ? formatHeroNameFromInternal(heroNameRaw) : base.heroName;
+  const catalogEntry = findHeroCatalogEntry(heroName);
 
-  const teamName =
+  const teamName: Side =
     typeof player.team_name === "string" && player.team_name.toLowerCase() === "dire"
-      ? ("Dire" as Side)
-      : ("Radiant" as Side);
+      ? "Dire"
+      : typeof player.team_name === "string" && player.team_name.toLowerCase() === "radiant"
+      ? "Radiant"
+      : base.side;
 
+  const hasItemSlots = Object.keys(items).length > 0;
   const parsedItems: string[] = [];
-  for (let i = 0; i < 6; i++) {
-    const slot = items[`slot${i}`] as Record<string, unknown> | undefined;
-    if (slot && typeof slot.name === "string" && slot.name !== "empty") {
-      parsedItems.push(
-        slot.name
-          .replace(/^item_/, "")
-          .split("_")
-          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-          .join(" ")
-      );
+  if (hasItemSlots) {
+    for (let i = 0; i < 6; i++) {
+      const slot = items[`slot${i}`] as Record<string, unknown> | undefined;
+      if (slot && typeof slot.name === "string" && slot.name !== "empty") {
+        parsedItems.push(
+          slot.name
+            .replace(/^item_/, "")
+            .split("_")
+            .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+            .join(" ")
+        );
+      }
     }
   }
 
@@ -343,57 +504,79 @@ export function parseValveGsiPayload(
       ? player.net_worth
       : typeof player.gold === "number"
       ? player.gold
-      : previous.netWorth;
+      : base.netWorth;
 
   const roshState = typeof map.roshan_state === "string" ? map.roshan_state : "";
-  let roshanDeathTimeSec = previous.roshanDeathTimeSec;
-  let aegisExpireTimeSec = previous.aegisExpireTimeSec;
-  if (roshState === "alive") {
-    roshanDeathTimeSec = null;
-  } else if (roshState === "respawn_base" && previous.roshanStatus === "alive") {
-    roshanDeathTimeSec = clockTime;
-    aegisExpireTimeSec = clockTime + 300;
+  let roshanDeathTimeSec = isDemoMode ? null : base.roshanDeathTimeSec;
+  let aegisExpireTimeSec = isDemoMode ? null : base.aegisExpireTimeSec;
+  if (!isDemoMode) {
+    if (roshState === "alive") {
+      roshanDeathTimeSec = null;
+      aegisExpireTimeSec = null;
+    } else if (roshState === "respawn_base" && base.roshanStatus === "alive") {
+      roshanDeathTimeSec = clockTime;
+      aegisExpireTimeSec = clockTime + 300;
+    }
   }
 
   const next: LiveMatchState = {
-    ...previous,
+    ...base,
     source: "gsi",
     gameTimeSec: clockTime,
-    mapState: typeof map.game_state === "string" ? map.game_state : previous.mapState,
+    mapState: typeof map.game_state === "string" ? map.game_state : base.mapState,
+    mapName,
+    customGameName,
+    isDemoMode,
+    enemyDataAvailable,
+    enemyInfoMessage,
     heroName,
-    heroLevel: typeof hero.level === "number" ? hero.level : previous.heroLevel,
+    heroLevel: typeof hero.level === "number" ? hero.level : base.heroLevel,
     side: teamName,
-    hp: typeof hero.health === "number" ? hero.health : previous.hp,
-    maxHp: typeof hero.max_health === "number" ? hero.max_health : previous.maxHp,
-    mana: typeof hero.mana === "number" ? hero.mana : previous.mana,
-    maxMana: typeof hero.max_mana === "number" ? hero.max_mana : previous.maxMana,
-    gold: typeof player.gold === "number" ? player.gold : previous.gold,
+    hp: typeof hero.health === "number" ? hero.health : base.hp,
+    maxHp: typeof hero.max_health === "number" ? hero.max_health : base.maxHp,
+    mana: typeof hero.mana === "number" ? hero.mana : base.mana,
+    maxMana: typeof hero.max_mana === "number" ? hero.max_mana : base.maxMana,
+    gold: typeof player.gold === "number" ? player.gold : base.gold,
     netWorth,
-    kills: typeof player.kills === "number" ? player.kills : previous.kills,
-    deaths: typeof player.deaths === "number" ? player.deaths : previous.deaths,
-    assists: typeof player.assists === "number" ? player.assists : previous.assists,
-    lastHits: typeof player.last_hits === "number" ? player.last_hits : previous.lastHits,
-    denies: typeof player.denies === "number" ? player.denies : previous.denies,
-    gpm: typeof player.gpm === "number" ? player.gpm : previous.gpm,
-    xpm: typeof player.xpm === "number" ? player.xpm : previous.xpm,
+    kills: typeof player.kills === "number" ? player.kills : base.kills,
+    deaths: typeof player.deaths === "number" ? player.deaths : base.deaths,
+    assists: typeof player.assists === "number" ? player.assists : base.assists,
+    lastHits: typeof player.last_hits === "number" ? player.last_hits : base.lastHits,
+    denies: typeof player.denies === "number" ? player.denies : base.denies,
+    gpm: typeof player.gpm === "number" ? player.gpm : base.gpm,
+    xpm: typeof player.xpm === "number" ? player.xpm : base.xpm,
     wardScore:
       typeof player.wards_purchased === "number"
         ? player.wards_purchased * 85
-        : previous.wardScore,
+        : base.wardScore,
     buybackCost:
-      typeof hero.buyback_cost === "number" ? hero.buyback_cost : estimateBuybackCost(netWorth),
+      typeof hero.buyback_cost === "number"
+        ? hero.buyback_cost
+        : netWorth > 0
+        ? estimateBuybackCost(netWorth)
+        : 0,
     buybackCooldownSec:
       typeof hero.buyback_cooldown === "number"
         ? hero.buyback_cooldown
-        : previous.buybackCooldownSec,
+        : base.buybackCooldownSec,
     buybackReady:
       typeof hero.buyback_cooldown === "number"
         ? hero.buyback_cooldown === 0
-        : previous.buybackReady,
-    roshanStatus: roshState === "respawn_base" ? "dead" : "alive",
+        : base.buybackReady,
+    roshanStatus: !isDemoMode && roshState === "respawn_base" ? "dead" : "alive",
     roshanDeathTimeSec,
     aegisExpireTimeSec,
-    currentItems: parsedItems.length > 0 ? parsedItems : previous.currentItems,
+    playerZone: isDemoMode ? "Demo Hero Arena" : base.playerZone,
+    enemies,
+    currentItems: hasItemSlots ? parsedItems : base.currentItems,
+    skillBuildStep: catalogEntry ? catalogEntry.skillOrder : "No build guide stored for this hero yet",
+    nextTalent: catalogEntry ? catalogEntry.talents.lvl15 : "—",
+    recommendedItems: buildRecommendedItems(
+      heroName,
+      enemies.map((e) => e.name),
+      false
+    ),
+    events: Array.isArray(payload.events) && payload.events.length === 0 ? [] : base.events,
   };
 
   next.warnings = computeWarnings(next);
@@ -443,6 +626,26 @@ export function buildSampleGsiPayload(hero = "npc_dota_hero_juggernaut", clockTi
       slot4: { name: "item_magic_wand" },
       slot5: { name: "item_tpscroll" },
     },
+    auth: { token: "personal_dota_coach_local" },
+  };
+}
+
+export function buildDemoHeroGsiPayload() {
+  return {
+    map: {
+      name: "hero_demo_main",
+      customgamename: "hero_demo",
+      clock_time: 0,
+      game_state: "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS",
+    },
+    hero: {
+      name: "npc_dota_hero_ember_spirit",
+      level: 2,
+      health: 553,
+      max_health: 660,
+    },
+    events: [],
+    draft: {},
     auth: { token: "personal_dota_coach_local" },
   };
 }

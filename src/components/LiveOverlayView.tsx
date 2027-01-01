@@ -315,7 +315,13 @@ export default function LiveOverlayView({
                 </div>
                 <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#B7C1D1]">
                   <span>{darkWards.length} dark ward spots</span>
-                  <span className="font-mono-num">{missingEnemies.length} missing</span>
+                  <span className="font-mono-num">
+                    {state.isDemoMode
+                      ? "Demo Hero"
+                      : state.enemyDataAvailable
+                      ? `${missingEnemies.length} missing`
+                      : "Enemies n/a"}
+                  </span>
                 </div>
               </div>
             )}
@@ -342,25 +348,35 @@ export default function LiveOverlayView({
                   style={overlaySurfaceStyle}
                   className="w-full px-3.5 py-2.5 border border-[#2C3546] rounded-md backdrop-blur-md"
                 >
-                  <div className="text-[11px] text-[#9AA6B8] mb-1.5">Enemy Status · Buyback</div>
-                  <div className="space-y-1">
-                    {state.enemies.map((e) => (
-                      <div key={e.id} className="flex items-center justify-between gap-4 text-xs">
-                        <span className="text-[#E6EBF2]">{e.name}</span>
-                        <span className="font-mono-num text-[#B7C1D1]">
-                          {!e.alive
-                            ? `Dead ${e.respawnSec}s`
-                            : e.missing
-                            ? `Miss ${e.missingSec}s`
-                            : "Shown"}{" "}
-                          ·{" "}
-                          <span className={e.buybackReady ? "text-[#D4A446]" : "text-[#7A879C]"}>
-                            {e.buybackReady ? "BB" : formatClock(e.buybackCooldownSec)}
-                          </span>
-                        </span>
-                      </div>
-                    ))}
+                  <div className="text-[11px] text-[#9AA6B8] mb-1.5">
+                    {state.source === "simulation"
+                      ? "Mock Preview · Enemy Status"
+                      : "Live GSI · Enemy Status"}
                   </div>
+                  {!state.enemyDataAvailable || state.isDemoMode ? (
+                    <div className="text-xs text-[#CBD4E1]">
+                      {state.enemyInfoMessage || "Enemy information unavailable"}
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {state.enemies.map((e) => (
+                        <div key={e.id} className="flex items-center justify-between gap-4 text-xs">
+                          <span className="text-[#E6EBF2]">{e.name}</span>
+                          <span className="font-mono-num text-[#B7C1D1]">
+                            {!e.alive
+                              ? `Dead ${e.respawnSec}s`
+                              : e.missing
+                              ? `Miss ${e.missingSec}s`
+                              : "Shown"}{" "}
+                            ·{" "}
+                            <span className={e.buybackReady ? "text-[#D4A446]" : "text-[#7A879C]"}>
+                              {e.buybackReady ? "BB" : formatClock(e.buybackCooldownSec)}
+                            </span>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -389,10 +405,18 @@ export default function LiveOverlayView({
             Live Coaching Deck
           </h1>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#9AA6B8]">
-            <span>
+            <span
+              className={
+                state.source === "gsi"
+                  ? "text-[#58D691] font-medium"
+                  : "text-[#F0C25B] font-medium"
+              }
+            >
               {state.source === "gsi"
-                ? "Official Valve GSI Stream"
-                : "Interactive Match Simulation"}
+                ? state.isDemoMode
+                  ? "Live Valve GSI · Demo Hero Mode"
+                  : "Live Valve GSI Telemetry"
+                : "Mock / Preview Simulation"}
             </span>
             <span aria-hidden="true">·</span>
             <span>{state.heroName}</span>
@@ -402,7 +426,9 @@ export default function LiveOverlayView({
             <span>{settings.rank} Benchmark</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-num">
-              {gsiStatus.connected ? `GSI Active (${gsiStatus.packetCount})` : "Local Preview"}
+              {gsiStatus.connected
+                ? `GSI Packets: ${gsiStatus.packetCount}`
+                : "Preview Mode (No Live GSI)"}
             </span>
           </div>
         </div>
@@ -736,7 +762,11 @@ export default function LiveOverlayView({
 
             {state.warnings.length === 0 ? (
               <p className="text-xs text-[#9AA6B8]">
-                No immediate danger alerts. Farm lane vision lines and watch power rune timing.
+                {state.isDemoMode
+                  ? "Demo Hero mode detected. Enemy missing warnings and death-risk alerts are disabled."
+                  : !state.enemyDataAvailable
+                  ? "No live objective danger alerts. Enemy information unavailable in current GSI payload."
+                  : "No immediate danger alerts. Farm lane vision lines and watch power rune timing."}
               </p>
             ) : (
               <div className="space-y-2.5">
@@ -772,7 +802,11 @@ export default function LiveOverlayView({
                   Missing Heroes & Enemy Buyback
                 </h2>
                 <p className="text-xs text-[#9AA6B8]">
-                  Click status controls to test missing-hero alerts or track enemy buyback timers
+                  {state.source === "simulation"
+                    ? "Preview simulation data — click status controls to test missing-hero alerts"
+                    : state.isDemoMode
+                    ? "Disabled automatically in Demo Hero mode"
+                    : "Official Valve player-perspective GSI does not expose enemy fog-of-war visibility"}
                 </p>
               </div>
               <button
@@ -786,67 +820,82 @@ export default function LiveOverlayView({
               </button>
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b border-[#252C3A] text-left text-[#7A879C]">
-                    <th className="py-2 font-medium">Enemy Hero</th>
-                    <th className="py-2 font-medium">Map Status</th>
-                    <th className="py-2 font-medium">Last Seen</th>
-                    <th className="py-2 font-medium text-right">Buyback Cost</th>
-                    <th className="py-2 font-medium text-right">Buyback</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1D2330]">
-                  {state.enemies.map((enemy) => (
-                    <tr key={enemy.id} className="hover:bg-[#171C26]/70 transition-colors">
-                      <td className="py-2.5 text-[#E6EBF2] font-medium">
-                        {enemy.name}
-                        <span className="ml-2 text-[11px] font-normal text-[#7A879C]">
-                          {enemy.role.replace("Pos ", "P").split(" ")[0]}
-                        </span>
-                      </td>
-                      <td className="py-2.5">
-                        <button
-                          onClick={() => onToggleEnemyMissing(enemy.id)}
-                          className={`font-mono-num text-left transition-colors ${
-                            !enemy.alive
-                              ? "text-[#7A879C]"
-                              : enemy.missing
-                              ? "text-[#F2B76D] hover:text-white"
-                              : "text-[#2EA063] hover:text-white"
-                          }`}
-                        >
-                          {!enemy.alive
-                            ? `Respawn ${enemy.respawnSec}s`
-                            : enemy.missing
-                            ? `Missing ${formatShortDuration(enemy.missingSec)}`
-                            : "Visible"}
-                        </button>
-                      </td>
-                      <td className="py-2.5 text-[#9AA6B8]">{enemy.lastSeenZone}</td>
-                      <td className="py-2.5 text-right font-mono-num text-[#CBD4E1]">
-                        {enemy.buybackCost}g
-                      </td>
-                      <td className="py-2.5 text-right">
-                        <button
-                          onClick={() => onToggleEnemyBuyback(enemy.id)}
-                          className={`font-mono-num transition-colors ${
-                            enemy.buybackReady
-                              ? "text-[#D4A446] hover:text-[#F0C86E]"
-                              : "text-[#7A879C] hover:text-[#CBD4E1]"
-                          }`}
-                        >
-                          {enemy.buybackReady
-                            ? "Ready"
-                            : `CD ${formatClock(enemy.buybackCooldownSec)}`}
-                        </button>
-                      </td>
+            {!state.enemyDataAvailable || state.isDemoMode || state.enemies.length === 0 ? (
+              <div className="py-5 px-4 bg-[#0E1218] border border-[#252C3A] rounded-md text-xs text-[#CBD4E1]">
+                <div className="font-semibold text-white">
+                  {state.enemyInfoMessage || "Enemy information unavailable"}
+                </div>
+                <p className="mt-1 text-[#9AA6B8]">
+                  {state.isDemoMode
+                    ? `Detected map "${state.mapName || "hero_demo"}"${
+                        state.customGameName ? ` (${state.customGameName})` : ""
+                      }. Enemy missing alerts and death-risk percentages are disabled in Demo Hero mode.`
+                    : "No reliable enemy roster or visibility telemetry is present in the received Valve GSI payload, so missing-hero warnings and death risk are paused."}
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-[#252C3A] text-left text-[#7A879C]">
+                      <th className="py-2 font-medium">Enemy Hero</th>
+                      <th className="py-2 font-medium">Map Status</th>
+                      <th className="py-2 font-medium">Last Seen</th>
+                      <th className="py-2 font-medium text-right">Buyback Cost</th>
+                      <th className="py-2 font-medium text-right">Buyback</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-[#1D2330]">
+                    {state.enemies.map((enemy) => (
+                      <tr key={enemy.id} className="hover:bg-[#171C26]/70 transition-colors">
+                        <td className="py-2.5 text-[#E6EBF2] font-medium">
+                          {enemy.name}
+                          <span className="ml-2 text-[11px] font-normal text-[#7A879C]">
+                            {enemy.role.replace("Pos ", "P").split(" ")[0]}
+                          </span>
+                        </td>
+                        <td className="py-2.5">
+                          <button
+                            onClick={() => onToggleEnemyMissing(enemy.id)}
+                            className={`font-mono-num text-left transition-colors ${
+                              !enemy.alive
+                                ? "text-[#7A879C]"
+                                : enemy.missing
+                                ? "text-[#F2B76D] hover:text-white"
+                                : "text-[#2EA063] hover:text-white"
+                            }`}
+                          >
+                            {!enemy.alive
+                              ? `Respawn ${enemy.respawnSec}s`
+                              : enemy.missing
+                              ? `Missing ${formatShortDuration(enemy.missingSec)}`
+                              : "Visible"}
+                          </button>
+                        </td>
+                        <td className="py-2.5 text-[#9AA6B8]">{enemy.lastSeenZone}</td>
+                        <td className="py-2.5 text-right font-mono-num text-[#CBD4E1]">
+                          {enemy.buybackCost}g
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            onClick={() => onToggleEnemyBuyback(enemy.id)}
+                            className={`font-mono-num transition-colors ${
+                              enemy.buybackReady
+                                ? "text-[#D4A446] hover:text-[#F0C86E]"
+                                : "text-[#7A879C] hover:text-[#CBD4E1]"
+                            }`}
+                          >
+                            {enemy.buybackReady
+                              ? "Ready"
+                              : `CD ${formatClock(enemy.buybackCooldownSec)}`}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
 
           {/* Last-Hit Pace & Net Worth Benchmark */}
@@ -914,33 +963,39 @@ export default function LiveOverlayView({
               </div>
             </div>
 
-            <div className="divide-y divide-[#1D2330]">
-              {state.recommendedItems.map((rec) => {
-                const owned = state.currentItems.some(
-                  (i) => i.toLowerCase() === rec.item.toLowerCase()
-                );
-                return (
-                  <div key={rec.item} className="py-2.5 flex items-center justify-between gap-4">
-                    <div>
-                      <div className="flex items-center gap-2 text-sm font-medium text-[#E6EBF2]">
-                        <span>{rec.item}</span>
-                        <span className="text-[11px] font-normal text-[#7A879C]">
-                          {rec.priority} · {owned ? "Owned" : `Target ${rec.timing}`}
-                        </span>
+            {state.recommendedItems.length === 0 ? (
+              <p className="text-xs text-[#9AA6B8]">
+                No local item guide stored for {state.heroName} yet. Actual equipped items will appear here as Valve GSI reports them.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#1D2330]">
+                {state.recommendedItems.map((rec) => {
+                  const owned = state.currentItems.some(
+                    (i) => i.toLowerCase() === rec.item.toLowerCase()
+                  );
+                  return (
+                    <div key={rec.item} className="py-2.5 flex items-center justify-between gap-4">
+                      <div>
+                        <div className="flex items-center gap-2 text-sm font-medium text-[#E6EBF2]">
+                          <span>{rec.item}</span>
+                          <span className="text-[11px] font-normal text-[#7A879C]">
+                            {rec.priority} · {owned ? "Owned" : `Target ${rec.timing}`}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#9AA6B8] mt-0.5">{rec.reason}</p>
                       </div>
-                      <p className="text-xs text-[#9AA6B8] mt-0.5">{rec.reason}</p>
+                      <span
+                        className={`text-xs font-mono-num whitespace-nowrap ${
+                          owned ? "text-[#2EA063]" : "text-[#D4A446]"
+                        }`}
+                      >
+                        {owned ? "Completed" : "Queue Next"}
+                      </span>
                     </div>
-                    <span
-                      className={`text-xs font-mono-num whitespace-nowrap ${
-                        owned ? "text-[#2EA063]" : "text-[#D4A446]"
-                      }`}
-                    >
-                      {owned ? "Completed" : "Queue Next"}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
         </div>
       </div>

@@ -221,11 +221,16 @@ export default function App() {
   const triggerVoiceDemo = useCallback(
     (cue: "threeMissing" | "roshanSoon" | "buybackReady" | "smokeCare") => {
       const text = VOICE_PHRASES[settings.voiceLanguage][cue];
+      const canShowPreviewRisk =
+        liveStateRef.current.source === "simulation" &&
+        liveStateRef.current.enemyDataAvailable &&
+        !liveStateRef.current.isDemoMode;
       setActiveCallout({
         id: `demo-${Date.now()}`,
         headline: text,
         tone: cue === "roshanSoon" || cue === "buybackReady" ? "warning" : "danger",
-        riskPct: cue === "threeMissing" || cue === "smokeCare" ? 35 : undefined,
+        riskPct:
+          canShowPreviewRisk && (cue === "threeMissing" || cue === "smokeCare") ? 35 : undefined,
         createdAt: Date.now(),
         durationMs: 6500,
       });
@@ -261,7 +266,14 @@ export default function App() {
     const intervalMs = overlayFullMode ? 7500 : 10000;
     const timer = window.setInterval(pushCallout, intervalMs);
     return () => window.clearInterval(timer);
-  }, [overlayFullMode, settings.autoCallouts, settings.voiceLanguage]);
+  }, [
+    liveState.enemyDataAvailable,
+    liveState.isDemoMode,
+    liveState.source,
+    overlayFullMode,
+    settings.autoCallouts,
+    settings.voiceLanguage,
+  ]);
 
   const handleMarkRoshanDead = () => {
     setLiveState((prev) => {
@@ -404,8 +416,12 @@ export default function App() {
               {
                 time: formatClock(Math.max(180, liveState.gameTimeSec - 320)),
                 location: liveState.playerZone,
-                missingEnemies: missingNames.length ? missingNames : ["Enemy Mid", "Enemy Support"],
-                cause: "Fought near dark cliff while enemy smoke rotation was unspotted.",
+                missingEnemies: missingNames.length
+                  ? missingNames
+                  : ["Enemy information unavailable"],
+                cause: liveState.enemyDataAvailable
+                  ? "Caught while enemies were off the minimap."
+                  : "Enemy visibility telemetry was unavailable for this match.",
                 correction: "Reset behind tower vision or wait for team sentry before pushing wave.",
               },
             ]

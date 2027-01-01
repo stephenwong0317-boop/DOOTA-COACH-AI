@@ -88,6 +88,11 @@ export interface LiveMatchState {
   source: "simulation" | "gsi";
   gameTimeSec: number; // negative during horn countdown, positive after 0:00
   mapState: string;
+  mapName: string;
+  customGameName: string;
+  isDemoMode: boolean;
+  enemyDataAvailable: boolean;
+  enemyInfoMessage: string | null;
   heroName: string;
   heroLevel: number;
   side: Side;

@@ -2,7 +2,12 @@ import type { CoachCalloutTone, LiveCalloutMessage } from "../components/LiveCoa
 import type { LiveMatchState, VoiceLanguage } from "../types/dota";
 import { computeRoshanTimers, computeRuneTimers, formatClock } from "./timers";
 
-export function computeDeathRiskPct(state: LiveMatchState): number {
+export function computeDeathRiskPct(state: LiveMatchState): number | null {
+  // Never invent fake death-risk percentages in Demo Hero mode or without real enemy data.
+  if (state.isDemoMode || !state.enemyDataAvailable || state.enemies.length === 0) {
+    return null;
+  }
+
   const missingAlive = state.enemies.filter((e) => e.alive && e.missing);
   const missingLong = missingAlive.filter((e) => e.missingSec >= 10);
   const hpPct = state.maxHp > 0 ? state.hp / state.maxHp : 1;
@@ -22,6 +27,8 @@ export function computeDeathRiskPct(state: LiveMatchState): number {
 
 function buildLocalizedHeadline(
   key:
+    | "demoMode"
+    | "enemyUnavailable"
     | "deathRisk"
     | "noBuyback"
     | "roshSoon"
@@ -32,7 +39,7 @@ function buildLocalizedHeadline(
     | "smokeThreat",
   lang: VoiceLanguage,
   data: {
-    riskPct: number;
+    riskPct: number | null;
     missingNames: string;
     aegisSec: number;
     powerSec: number;
@@ -40,8 +47,12 @@ function buildLocalizedHeadline(
 ): string {
   if (lang === "fil-PH") {
     switch (key) {
+      case "demoMode":
+        return "Demo Hero mode active. Naka-off ang enemy warnings at death risk.";
+      case "enemyUnavailable":
+        return "Live GSI connected. Enemy information unavailable.";
       case "deathRisk":
-        return `${data.riskPct}% panganib mamatay. Nawawala sina ${data.missingNames}.`;
+        return `${data.riskPct ?? 0}% panganib mamatay. Nawawala sina ${data.missingNames}.`;
       case "noBuyback":
         return "Walang buyback. Huwag lumaban dito, mag-farm muna nang ligtas.";
       case "roshSoon":
@@ -61,8 +72,12 @@ function buildLocalizedHeadline(
 
   if (lang === "es-ES") {
     switch (key) {
+      case "demoMode":
+        return "Modo Demo Hero activo. Alertas de enemigos desactivadas.";
+      case "enemyUnavailable":
+        return "GSI en vivo conectado. Información de enemigos no disponible.";
       case "deathRisk":
-        return `${data.riskPct}% riesgo de muerte. Faltan ${data.missingNames}.`;
+        return `${data.riskPct ?? 0}% riesgo de muerte. Faltan ${data.missingNames}.`;
       case "noBuyback":
         return "Sin recompra. No pelees aquí, retrocede.";
       case "roshSoon":
@@ -82,8 +97,12 @@ function buildLocalizedHeadline(
 
   if (lang === "ru-RU") {
     switch (key) {
+      case "demoMode":
+        return "Режим Demo Hero. Предупреждения о врагах отключены.";
+      case "enemyUnavailable":
+        return "GSI подключен. Данные о врагах недоступны.";
       case "deathRisk":
-        return `${data.riskPct}% риск смерти. Нет на карте: ${data.missingNames}.`;
+        return `${data.riskPct ?? 0}% риск смерти. Нет на карте: ${data.missingNames}.`;
       case "noBuyback":
         return "Нет байбэка. Не принимай драку здесь.";
       case "roshSoon":
@@ -103,8 +122,12 @@ function buildLocalizedHeadline(
 
   if (lang === "zh-CN") {
     switch (key) {
+      case "demoMode":
+        return "试玩模式已启用，已关闭敌方消失警告和阵亡风险。";
+      case "enemyUnavailable":
+        return "实时 GSI 已连接，敌方信息不可用。";
       case "deathRisk":
-        return `${data.riskPct}% 阵亡风险。${data.missingNames} 消失。`;
+        return `${data.riskPct ?? 0}% 阵亡风险。${data.missingNames} 消失。`;
       case "noBuyback":
         return "没有买活，不要在这里接团。";
       case "roshSoon":
@@ -122,8 +145,11 @@ function buildLocalizedHeadline(
     }
   }
 
-  // Default English — crisp Highground-style spoken subtitles
   switch (key) {
+    case "demoMode":
+      return "Demo Hero mode active. Enemy warnings and death risk are disabled.";
+    case "enemyUnavailable":
+      return "Live GSI connected. Enemy information unavailable.";
     case "deathRisk":
       return `${data.missingNames} are missing. Back off to safer vision.`;
     case "noBuyback":
@@ -139,7 +165,7 @@ function buildLocalizedHeadline(
     case "winningPush":
       return "Winning tempo. Take the tower or secure objective control.";
     case "smokeThreat":
-      return "High smoke risk. Three enemies dark across river.";
+      return "High smoke risk. Three or more enemies are off the map.";
   }
 }
 
@@ -148,15 +174,33 @@ export function generateContextualCallout(
   lang: VoiceLanguage,
   rotationIndex: number
 ): LiveCalloutMessage {
+  // Demo Hero mode: never generate enemy missing alerts or fake death-risk %
+  if (state.isDemoMode) {
+    return {
+      id: `call-demo-${Date.now()}-${rotationIndex}`,
+      headline: buildLocalizedHeadline("demoMode", lang, {
+        riskPct: null,
+        missingNames: "",
+        aegisSec: 0,
+        powerSec: 0,
+      }),
+      tone: "positive",
+      riskPct: undefined,
+      createdAt: Date.now(),
+      durationMs: 6500,
+    };
+  }
+
   const riskPct = computeDeathRiskPct(state);
-  const missingAlive = state.enemies.filter((e) => e.alive && e.missing);
-  const missingNames =
-    missingAlive.length > 0
-      ? missingAlive
-          .slice(0, 2)
-          .map((e) => e.name)
-          .join(" and ")
-      : "Enemy Mid and Offlane";
+  const canEvaluateEnemies = state.enemyDataAvailable && state.enemies.length > 0;
+  const missingAlive = canEvaluateEnemies
+    ? state.enemies.filter((e) => e.alive && e.missing)
+    : [];
+  const missingNames = missingAlive
+    .slice(0, 2)
+    .map((e) => e.name)
+    .join(" and ");
+
   const roshan = computeRoshanTimers(
     state.gameTimeSec,
     state.roshanDeathTimeSec,
@@ -170,7 +214,7 @@ export function generateContextualCallout(
     includeRisk?: boolean;
   }> = [];
 
-  if (missingAlive.length >= 3) {
+  if (canEvaluateEnemies && missingAlive.length >= 3) {
     candidates.push({ key: "deathRisk", tone: "danger", includeRisk: true });
     candidates.push({ key: "smokeThreat", tone: "danger", includeRisk: true });
   }
@@ -183,18 +227,22 @@ export function generateContextualCallout(
   if (roshan.status === "dead" && roshan.minRespawnInSec !== null && roshan.minRespawnInSec <= 45) {
     candidates.push({ key: "roshSoon", tone: "warning" });
   }
-  if (runes.powerInSec <= 25 && runes.powerInSec > 0) {
+  if (state.gameTimeSec >= 345 && runes.powerInSec <= 25 && runes.powerInSec > 0) {
     candidates.push({ key: "powerRune", tone: "warning" });
   }
-  if (runes.isStackWindow) {
+  if (state.gameTimeSec > 0 && runes.isStackWindow) {
     candidates.push({ key: "stackCue", tone: "warning" });
   }
+
   if (candidates.length === 0) {
-    candidates.push(
-      { key: "deathRisk", tone: riskPct >= 30 ? "danger" : "warning", includeRisk: true },
-      { key: "winningPush", tone: "positive" },
-      { key: "noBuyback", tone: "danger" }
-    );
+    if (canEvaluateEnemies && riskPct !== null) {
+      candidates.push(
+        { key: "deathRisk", tone: riskPct >= 30 ? "danger" : "warning", includeRisk: true },
+        { key: "winningPush", tone: "positive" }
+      );
+    } else {
+      candidates.push({ key: "enemyUnavailable", tone: "warning" });
+    }
   }
 
   const pick = candidates[rotationIndex % candidates.length];
@@ -209,7 +257,7 @@ export function generateContextualCallout(
     id: `call-${Date.now()}-${rotationIndex}`,
     headline,
     tone: pick.tone,
-    riskPct: pick.includeRisk ? riskPct : undefined,
+    riskPct: pick.includeRisk && riskPct !== null ? riskPct : undefined,
     createdAt: Date.now(),
     durationMs: 6500,
   };

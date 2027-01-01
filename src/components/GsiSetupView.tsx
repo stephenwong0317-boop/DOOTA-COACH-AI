@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, Check, Copy, Download, RefreshCw, Send } from "lucide-react";
 import type { GsiStatusInfo } from "../types/dota";
-import { buildSampleGsiPayload } from "../utils/gsiParser";
+import { buildDemoHeroGsiPayload, buildSampleGsiPayload } from "../utils/gsiParser";
 
 interface GsiSetupViewProps {
   gsiStatus: GsiStatusInfo;
@@ -103,6 +103,31 @@ export default function GsiSetupView({ gsiStatus }: GsiSetupViewProps) {
     }
   };
 
+  const handleSendDemoHeroPacket = async () => {
+    setSending(true);
+    setTestResult(null);
+    try {
+      const payload = buildDemoHeroGsiPayload();
+      const res = await fetch("/api/gsi", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { ok?: boolean; packetCount?: number; error?: string };
+      if (!res.ok) {
+        setTestResult(`Error: ${data.error || res.statusText}`);
+      } else {
+        setTestResult(
+          `Demo Hero packet received (total #${data.packetCount}). Switch to Live Overlay to verify Ember Spirit, disabled missing warnings, and no fake death risk.`
+        );
+      }
+    } catch (err) {
+      setTestResult(err instanceof Error ? err.message : "Failed to send Demo Hero GSI packet.");
+    } finally {
+      setSending(false);
+    }
+  };
+
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 pb-5 border-b border-[#252C3A]">
@@ -131,6 +156,13 @@ export default function GsiSetupView({ gsiStatus }: GsiSetupViewProps) {
           >
             <Send className="w-3.5 h-3.5" />
             {sending ? "Sending..." : "Send Test GSI Packet"}
+          </button>
+          <button
+            onClick={handleSendDemoHeroPacket}
+            disabled={sending}
+            className="px-3.5 py-2 text-xs font-medium bg-[#171C26] border border-[#252C3A] hover:bg-[#1F2634] text-[#F0C25B] rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            Test Demo Hero
           </button>
         </div>
       </div>
