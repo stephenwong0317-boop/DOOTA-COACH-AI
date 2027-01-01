@@ -1,12 +1,21 @@
 import { useEffect, useState } from "react";
-import { RotateCcw, Volume2, X } from "lucide-react";
+import { RotateCcw, RefreshCw, Volume2, X } from "lucide-react";
 import { DEFAULT_SETTINGS, RANK_OPTIONS, ROLE_OPTIONS } from "../data/dotaKnowledge";
 import type { CoachAlertsConfig, CoachSettings, Talkativeness, VoiceLanguage } from "../types/dota";
+import type { EnemyRosterState, GankWarningEvent } from "../utils/enemyTracker";
+import { ALL_DOTA_HEROES } from "../utils/heroRoster";
 import { listAvailableVoices, speakCoachLine, VOICE_PHRASES } from "../utils/voiceCoach";
+
+type RosterPayload = EnemyRosterState & {
+  gankWarnings?: GankWarningEvent[];
+  debugImages?: { topbar: boolean; minimap: boolean };
+};
 
 interface SettingsDrawerProps {
   open: boolean;
   settings: CoachSettings;
+  roster?: RosterPayload | null;
+  focusRoster?: boolean;
   onChange: (next: CoachSettings) => void;
   onClose: () => void;
 }
@@ -30,8 +39,19 @@ const ALERT_LABELS: Array<{ key: keyof CoachAlertsConfig; label: string; desc: s
   { key: "itemTips", label: "Item & Build Tips", desc: "Dynamic counter-item advice vs enemy lineup" },
 ];
 
-export default function SettingsDrawer({ open, settings, onChange, onClose }: SettingsDrawerProps) {
+export default function SettingsDrawer({
+  open,
+  settings,
+  roster,
+  focusRoster = false,
+  onChange,
+  onClose,
+}: SettingsDrawerProps) {
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [heroInputs, setHeroInputs] = useState<string[]>(["", "", "", "", ""]);
+  const [rosterMsg, setRosterMsg] = useState<string | null>(null);
+  const [rosterBusy, setRosterBusy] = useState(false);
+  const [imgBust, setImgBust] = useState(Date.now());
 
   useEffect(() => {
     if (!open) return;
@@ -43,7 +63,193 @@ export default function SettingsDrawer({ open, settings, onChange, onClose }: Se
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open || !roster?.heroes) return;
+    setHeroInputs(Array.from({ length: 5 }, (_, i) => roster.heroes[i] || ""));
+  }, [open, roster?.heroes?.join(",")]);
+
   if (!open) return null;
+
+  const handleSaveRoster = async () => {
+    setRosterBusy(true);
+    setRosterMsg(null);
+    try {
+      const res = await fetch("/api/roster/manual", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ heroes: heroInputs }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setRosterMsg(data.error || "Could not save roster.");
+      } else {
+        setRosterMsg(`Saved ${data.heroes?.length || 0}/5 enemy heroes.`);
+        setImgBust(Date.now());
+      }
+    } catch {
+      setRosterMsg("Failed to contact local server.");
+    } finally {
+      setRosterBusy(false);
+    }
+  };
+
+  const handleResetRoster = async () => {
+    setRosterBusy(true);
+    setRosterMsg(null);
+    try {
+      await fetch("/api/roster/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      setHeroInputs(["", "", "", "", ""]);
+      setRosterMsg("Roster cleared. Auto-detection will retry.");
+    } catch {
+      setRosterMsg("Failed to reset roster.");
+    } finally {
+      setRosterBusy(false);
+    }
+  };
+
+  const rosterSection = (
+    <section
+      className={`space-y-3 ${focusRoster ? "pb-4 border-b border-[#252C3A]" : "pt-4 border-t border-[#252C3A]"}`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold text-white">Enemy Roster (Manual Fallback)</h3>
+          <p className="text-[11px] text-[#7A879C]">
+            Auto-detected from the top bar. Edit only if a portrait was misread.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setImgBust(Date.now())}
+          title="Refresh debug screenshots"
+          className="p-1.5 text-[#9AA6B8] hover:text-white rounded-md hover:bg-[#171C26]"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {roster?.lastError && (
+        <div className="text-[11px] text-[#E6B86A] bg-[#D4A446]/10 border border-[#D4A446]/30 rounded px-2.5 py-1.5">
+          {roster.lastError}
+        </div>
+      )}
+
+      <datalist id="dota-hero-list">
+        {ALL_DOTA_HEROES.map((name) => (
+          <option key={name} value={name} />
+        ))}
+      </datalist>
+
+      <div className="grid grid-cols-1 gap-2">
+        {heroInputs.map((val, idx) => (
+          <div key={idx} className="flex items-center gap-2">
+            <span className="w-5 text-[11px] font-mono-num text-[#7A879C]">{idx + 1}.</span>
+            <input
+              type="text"
+              list="dota-hero-list"
+              value={val}
+              placeholder={`Enemy hero ${idx + 1}`}
+              onChange={(e) => {
+                const next = [...heroInputs];
+                next[idx] = e.target.value;
+                setHeroInputs(next);
+              }}
+              className="flex-1 px-2.5 py-1.5 text-xs bg-[#0B0D11] border border-[#252C3A] rounded-md text-[#E6EBF2]"
+            />
+          </div>
+        ))}
+      </div>
+
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={rosterBusy}
+          onClick={handleSaveRoster}
+          className="flex-1 px-3 py-1.5 text-xs font-medium bg-[#D4A446] hover:bg-[#C29338] text-[#0B0D11] rounded-md transition-colors disabled:opacity-60"
+        >
+          Save Roster
+        </button>
+        <button
+          type="button"
+          disabled={rosterBusy}
+          onClick={handleResetRoster}
+          className="px-3 py-1.5 text-xs font-medium bg-[#171C26] border border-[#252C3A] hover:bg-[#1F2634] text-[#CBD4E1] rounded-md transition-colors disabled:opacity-60"
+        >
+          Reset
+        </button>
+      </div>
+
+      {rosterMsg && <div className="text-[11px] text-[#7EE2AC]">{rosterMsg}</div>}
+
+      {roster && roster.tracked && roster.tracked.length > 0 && (
+        <div className="space-y-1.5 pt-2">
+          <div className="text-[11px] font-medium text-[#9AA6B8]">
+            Live Tracking · {roster.deadDetectionSupported ? "Dead check active" : "Dead check unavailable"}
+          </div>
+          <div className="text-[10px] text-[#7A879C]">{roster.deadDetectionNote}</div>
+          <div className="divide-y divide-[#1D2330] border border-[#252C3A] rounded-md bg-[#0B0D11]">
+            {roster.tracked.map((hero) => {
+              const statusText = hero.dead
+                ? "Likely dead"
+                : hero.visible
+                ? `Visible (${hero.lastSeenZone || "map"})`
+                : hero.missing
+                ? `Missing ${hero.missingSec}s (${hero.lastSeenZone || "unknown"})`
+                : "Not seen yet";
+              return (
+                <div key={hero.name} className="px-2.5 py-1.5 flex items-center justify-between text-[11px]">
+                  <span className="text-[#E6EBF2] font-medium">{hero.name}</span>
+                  <span
+                    className={
+                      hero.dead
+                        ? "text-[#7A879C]"
+                        : hero.missing
+                        ? "text-[#F17A68]"
+                        : hero.visible
+                        ? "text-[#7EE2AC]"
+                        : "text-[#9AA6B8]"
+                    }
+                  >
+                    {statusText}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {roster?.debugImages && (roster.debugImages.topbar || roster.debugImages.minimap) && (
+        <div className="space-y-2 pt-2">
+          <div className="text-[11px] font-medium text-[#9AA6B8]">Latest Annotated Screenshots</div>
+          {roster.debugImages.topbar && (
+            <div className="space-y-1">
+              <div className="text-[10px] text-[#7A879C]">Top hero bar</div>
+              <img
+                src={`/api/debug/image/topbar?t=${imgBust}`}
+                alt="Annotated top hero bar"
+                className="w-full rounded border border-[#252C3A] bg-[#0B0D11]"
+              />
+            </div>
+          )}
+          {roster.debugImages.minimap && (
+            <div className="space-y-1">
+              <div className="text-[10px] text-[#7A879C]">Minimap detections</div>
+              <img
+                src={`/api/debug/image/minimap?t=${imgBust}`}
+                alt="Annotated minimap detections"
+                className="w-48 rounded border border-[#252C3A] bg-[#0B0D11]"
+              />
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
 
   const update = <K extends keyof CoachSettings>(key: K, value: CoachSettings[K]) => {
     onChange({ ...settings, [key]: value });
@@ -83,6 +289,8 @@ export default function SettingsDrawer({ open, settings, onChange, onClose }: Se
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
+          {focusRoster && rosterSection}
+
           {/* Role & Rank Benchmarks */}
           <section className="space-y-3">
             <h3 className="text-sm font-semibold text-white">Role & Rank Benchmarks</h3>
@@ -289,6 +497,8 @@ export default function SettingsDrawer({ open, settings, onChange, onClose }: Se
               ))}
             </div>
           </section>
+
+          {!focusRoster && rosterSection}
         </div>
 
         <div className="px-6 py-4 border-t border-[#252C3A] flex items-center justify-between">

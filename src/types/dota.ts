@@ -225,6 +225,9 @@ export interface DesktopMinimapStatus {
   error: string | null;
   corner?: "bottom-left" | "bottom-right";
   lastScanAt?: number | null;
+  rosterHeroes?: string[];
+  rosterComplete?: boolean;
+  rosterError?: string | null;
 }
 
 export interface DesktopTestCalloutPayload {

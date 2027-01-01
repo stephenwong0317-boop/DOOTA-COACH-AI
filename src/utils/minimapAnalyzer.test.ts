@@ -93,7 +93,39 @@ describe("analyzeMinimapBitmap", () => {
     assert.equal(result.enemiesNearMe, 2);
     assert.equal(result.enemiesMissing, 2);
     assert.equal(result.alliesVisible, 1);
-    assert.equal(result.primaryThreatZone, "THEIR JUNGLE");
+    assert.equal(result.primaryThreatZone, "Dire jungle");
+  });
+
+  it("rejects tiny creep dots, yellow/cyan wards, and hollow ping rings", () => {
+    const buf = makeBaseMinimapBgra(160, 160);
+    // Tiny 2x2 red creep dot (area=4 < minHeroArea=10)
+    drawDiscBgra(buf, 160, 160, 40, 40, 1, 230, 35, 35);
+    // Bright yellow observer ward
+    drawDiscBgra(buf, 160, 160, 70, 70, 4, 240, 220, 40);
+    // Bright cyan sentry ward
+    drawDiscBgra(buf, 160, 160, 90, 90, 4, 50, 215, 240);
+    // Hollow expanding red ping ring (fillRatio < 0.30)
+    const cx = 120;
+    const cy = 60;
+    for (let a = 0; a < 360; a += 4) {
+      const px = Math.round(cx + Math.cos((a * Math.PI) / 180) * 12);
+      const py = Math.round(cy + Math.sin((a * Math.PI) / 180) * 12);
+      const idx = (py * 160 + px) * 4;
+      buf[idx] = 35;
+      buf[idx + 1] = 35;
+      buf[idx + 2] = 235;
+      buf[idx + 3] = 255;
+    }
+
+    const result = analyzeMinimapBitmap({
+      width: 160,
+      height: 160,
+      format: "bgra",
+      dataBase64: buf.toString("base64"),
+      playerSide: "Radiant",
+    });
+
+    assert.equal(result.enemiesVisible, 0);
   });
 
   it("suppresses enemy detections in Demo Hero mode", () => {
@@ -154,7 +186,7 @@ describe("evaluateCoachCallout (event-driven, zero spam)", () => {
     assert.ok(first !== null);
     assert.match(first.headline, /DEATH RISK/);
     assert.match(first.headline, /TWO OF THEM AHEAD/);
-    assert.match(first.headline, /THEIR JUNGLE/);
+    assert.match(first.headline, /DIRE JUNGLE/);
 
     // Identical follow-up scan must NOT repeat the callout
     const second = evaluateCoachCallout(live, minimap, "en-US", tracker, 54000);

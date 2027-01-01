@@ -1,6 +1,7 @@
 import type { CoachCalloutTone, LiveCalloutMessage } from "../components/LiveCoachCaption";
 import type { LiveMatchState, VoiceLanguage } from "../types/dota";
 import type { MinimapScanResult } from "./minimapAnalyzer";
+import type { EnemyRosterState, GankWarningEvent } from "./enemyTracker";
 import { computeRoshanTimers, computeRuneTimers, formatClock } from "./timers";
 
 const NUMBER_WORDS = ["ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE"];
@@ -71,6 +72,8 @@ export interface CalloutTracker {
   fightSamples: Array<{ timeSec: number; allyScore: number; enemyScore: number }>;
   lastFightReportedKey: string | null;
   lastEmittedHeadline: string | null;
+  announcedRosterKey: string | null;
+  lastGlobalCalloutMs: number;
 }
 
 export function createCalloutTracker(): CalloutTracker {
@@ -80,6 +83,8 @@ export function createCalloutTracker(): CalloutTracker {
     fightSamples: [],
     lastFightReportedKey: null,
     lastEmittedHeadline: null,
+    announcedRosterKey: null,
+    lastGlobalCalloutMs: 0,
   };
 }
 
@@ -116,11 +121,39 @@ export function evaluateCoachCallout(
   minimap: MinimapScanResult | null,
   lang: VoiceLanguage,
   tracker: CalloutTracker,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  roster?: EnemyRosterState | null,
+  gankWarnings?: GankWarningEvent[] | null
 ): LiveCalloutMessage | null {
   // Demo Hero mode: stay quiet — never invent enemy warnings or death risk.
   if (state.isDemoMode) {
     return null;
+  }
+
+  // 0a. Announce the confirmed 5 enemy heroes ONCE per match/roster update
+  if (roster && roster.complete && roster.heroes.length === 5) {
+    const rosterKey = `${roster.matchKey || "match"}:${roster.heroes.join(",")}`;
+    if (tracker.announcedRosterKey !== rosterKey) {
+      tracker.announcedRosterKey = rosterKey;
+      tracker.lastGlobalCalloutMs = nowMs;
+      const list = roster.heroes.map((h) => h.toUpperCase()).join(", ");
+      const text = `ENEMIES: ${list}`;
+      tracker.lastEmittedHeadline = text;
+      return makeCallout("roster-complete", text, "warning");
+    }
+  }
+
+  // 0b. Possible gank warnings (per-hero cooldown 35s, global spacing 8s, one callout at a time)
+  const warnings = gankWarnings ?? minimap?.gankWarnings ?? [];
+  if (warnings.length > 0 && nowMs - tracker.lastGlobalCalloutMs >= 8000) {
+    for (const w of warnings) {
+      const heroKey = `gank-${w.heroName.toLowerCase()}`;
+      if (canEmit(tracker, heroKey, nowMs, 35000)) {
+        tracker.lastGlobalCalloutMs = nowMs;
+        tracker.lastEmittedHeadline = w.message;
+        return makeCallout(heroKey, w.message, "danger");
+      }
+    }
   }
 
   // 1. Track real team fight score swings (from Valve GSI radiant_score / dire_score)

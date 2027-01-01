@@ -7,6 +7,7 @@ const {
   ipcMain,
   nativeImage,
   screen,
+  shell,
 } = require("electron");
 const http = require("http");
 const path = require("path");
@@ -219,18 +220,29 @@ function updateTrayMenu() {
 
   const minimapLabel = formatMinimapMenuLabel();
   const isReading = Boolean(minimapReader && minimapReader.enabled);
+  const readerState = minimapReader ? minimapReader.getState() : null;
+  const rosterHeroes = Array.isArray(readerState?.rosterHeroes) ? readerState.rosterHeroes : [];
+  const rosterLabel =
+    rosterHeroes.length === 5
+      ? `Enemies: ${rosterHeroes.join(", ")}`
+      : rosterHeroes.length > 0
+      ? `Enemies: ${rosterHeroes.length}/5 (${rosterHeroes.join(", ")})`
+      : readerState?.rosterError
+      ? `Enemies: ${String(readerState.rosterError).slice(0, 48)}`
+      : "Enemies: Waiting for match";
 
   const menu = Menu.buildFromTemplate([
     { label: `Personal Dota Coach v${APP_VERSION}`, enabled: false },
     { label: gsiLabel, enabled: false },
     { label: minimapLabel, enabled: false },
+    { label: rosterLabel, enabled: false },
     { type: "separator" },
     {
       label: isOverlayVisible ? "Hide Overlay (F9)" : "Show Overlay (F9)",
       click: () => toggleOverlayVisibility(),
     },
     {
-      label: "Test callout",
+      label: "Test callout (Ctrl+Shift+T)",
       click: () => sendTestCallout(),
     },
     {
@@ -304,8 +316,24 @@ function updateTrayMenu() {
       },
     },
     {
+      label: "Enemy Roster (Manual Fallback)...",
+      click: () => openDashboardWindow("roster"),
+    },
+    {
+      label: "Open Debug Screenshots Folder",
+      click: () => {
+        const debugDir = path.join(PROJECT_ROOT, "debug");
+        try {
+          fs.mkdirSync(debugDir, { recursive: true });
+          void shell.openPath(debugDir);
+        } catch (err) {
+          console.warn("Could not open debug folder:", err.message);
+        }
+      },
+    },
+    {
       label: "Open Settings...",
-      click: () => openDashboardWindow(true),
+      click: () => openDashboardWindow("settings"),
     },
     {
       label: "Open Dashboard & History",
@@ -437,6 +465,13 @@ function createOverlayWindow() {
     if (isOverlayVisible && !userHidOverlay) {
       enforceOverlayOnTop(false);
     }
+    // Show concise startup banner once without stealing focus
+    overlayWindow.webContents.send("coach:test-callout", {
+      headline: `PERSONAL DOTA COACH V${APP_VERSION} READY. F9 HIDE, CTRL+SHIFT+T TEST.`,
+      tone: "warning",
+      durationMs: 4500,
+      speak: false,
+    });
   });
 
   overlayWindow.on("closed", () => {
@@ -444,10 +479,11 @@ function createOverlayWindow() {
   });
 }
 
-function openDashboardWindow(openSettings = false) {
-  const targetUrl = openSettings ? `${DEV_URL}?open=settings` : DEV_URL;
+function openDashboardWindow(openMode = false) {
+  const query = openMode === "roster" ? "?open=roster" : openMode === true || openMode === "settings" ? "?open=settings" : "";
+  const targetUrl = `${DEV_URL}${query}`;
   if (dashboardWindow && !dashboardWindow.isDestroyed()) {
-    if (openSettings) {
+    if (query) {
       dashboardWindow.loadURL(targetUrl);
     }
     dashboardWindow.show();
@@ -536,10 +572,12 @@ function startGsiStatusPolling() {
         }
 
         if (minimapReader) {
-          minimapReader.setDemoMode(isDemo);
-          if (team === "dire" || team === "radiant") {
-            minimapReader.setPlayerSide(team === "dire" ? "Dire" : "Radiant");
-          }
+          minimapReader.setMatchContext({
+            matchKey: matchId || (mapName ? `${mapName}:${team}` : ""),
+            gameState,
+            playerSide: team === "dire" ? "Dire" : team === "radiant" ? "Radiant" : undefined,
+            isDemoMode: isDemo,
+          });
         }
       }
     } else {
@@ -595,6 +633,10 @@ app.whenReady().then(async () => {
 
   globalShortcut.register("CommandOrControl+Shift+M", () => {
     toggleMinimapReading();
+  });
+
+  globalShortcut.register("CommandOrControl+Shift+T", () => {
+    sendTestCallout();
   });
 
   ipcMain.handle("overlay:set-click-through", (_event, ignore) => {

@@ -30,6 +30,7 @@ import {
   createEmptyMinimapState,
   type MinimapScanResult,
 } from "./utils/minimapAnalyzer";
+import type { EnemyRosterState, GankWarningEvent } from "./utils/enemyTracker";
 import { formatClock } from "./utils/timers";
 import { speakCoachLine, VOICE_PHRASES } from "./utils/voiceCoach";
 
@@ -124,14 +125,22 @@ export default function App() {
   const [minimapState, setMinimapState] = useState<MinimapScanResult>(() =>
     createEmptyMinimapState("off", null)
   );
-  const isOpenSettingsQuery =
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("open") === "settings";
+  const openParam =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("open")
+      : null;
+  const isOpenSettingsQuery = openParam === "settings" || openParam === "roster";
+  const isOpenRosterQuery = openParam === "roster";
 
   const [simRunning, setSimRunning] = useState(!isElectronOverlayQuery);
   const [overlayFullMode, setOverlayFullMode] = useState(isElectronOverlayQuery);
   const [hudHidden, setHudHidden] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(!isElectronOverlayQuery && isOpenSettingsQuery);
+  const [rosterState, setRosterState] = useState<
+    (EnemyRosterState & { gankWarnings?: GankWarningEvent[]; debugImages?: { topbar: boolean; minimap: boolean } }) | null
+  >(null);
+  const rosterStateRef = useRef(rosterState);
+  rosterStateRef.current = rosterState;
   const [activeCallout, setActiveCallout] = useState<LiveCalloutMessage | null>(null);
   const calloutIndexRef = useRef(0);
   const calloutTrackerRef = useRef(createCalloutTracker());
@@ -250,13 +259,21 @@ export default function App() {
 
   // Event-driven coach evaluation helper (speaks aloud only when something important changes)
   const evaluateLiveCallout = useCallback(
-    (nextMatch: LiveMatchState, nextMinimap: MinimapScanResult) => {
+    (
+      nextMatch: LiveMatchState,
+      nextMinimap: MinimapScanResult,
+      nextRoster?: (EnemyRosterState & { gankWarnings?: GankWarningEvent[] }) | null
+    ) => {
       if (!settingsRef.current.autoCallouts) return;
+      const activeRoster = nextRoster !== undefined ? nextRoster : rosterStateRef.current;
       const callout = evaluateCoachCallout(
         nextMatch,
         nextMinimap,
         settingsRef.current.voiceLanguage,
-        calloutTrackerRef.current
+        calloutTrackerRef.current,
+        Date.now(),
+        activeRoster,
+        activeRoster?.gankWarnings ?? nextMinimap?.gankWarnings ?? null
       );
       if (!callout) return;
       setActiveCallout(callout);
@@ -279,6 +296,7 @@ export default function App() {
           packetCount: number;
           payload: Record<string, unknown> | null;
           minimap?: MinimapScanResult;
+          roster?: EnemyRosterState & { gankWarnings?: GankWarningEvent[]; debugImages?: { topbar: boolean; minimap: boolean } };
         };
         setGsiStatus({
           connected: data.connected,
@@ -290,6 +308,10 @@ export default function App() {
         if (data.minimap) {
           setMinimapState(data.minimap);
           minimapStateRef.current = data.minimap;
+        }
+        if (data.roster) {
+          setRosterState(data.roster);
+          rosterStateRef.current = data.roster;
         }
         if (data.payload) {
           setLiveState((prev) => {
@@ -321,7 +343,7 @@ export default function App() {
         const parsed = parseValveGsiPayload(data.payload, liveStateRef.current);
         liveStateRef.current = parsed;
         setLiveState(parsed);
-        evaluateLiveCallout(parsed, minimapStateRef.current);
+        evaluateLiveCallout(parsed, minimapStateRef.current, rosterStateRef.current);
       } catch {
         // Ignore malformed packet
       }
@@ -333,10 +355,26 @@ export default function App() {
         minimapStateRef.current = data;
         setMinimapState(data);
         if (liveStateRef.current.source === "gsi") {
-          evaluateLiveCallout(liveStateRef.current, data);
+          evaluateLiveCallout(liveStateRef.current, data, rosterStateRef.current);
         }
       } catch {
         // Ignore malformed minimap event
+      }
+    });
+
+    es.addEventListener("roster", (evt) => {
+      try {
+        const data = JSON.parse((evt as MessageEvent).data) as EnemyRosterState & {
+          gankWarnings?: GankWarningEvent[];
+          debugImages?: { topbar: boolean; minimap: boolean };
+        };
+        rosterStateRef.current = data;
+        setRosterState(data);
+        if (liveStateRef.current.source === "gsi" || data.complete) {
+          evaluateLiveCallout(liveStateRef.current, minimapStateRef.current, data);
+        }
+      } catch {
+        // Ignore malformed roster event
       }
     });
 
@@ -771,6 +809,8 @@ export default function App() {
       <SettingsDrawer
         open={settingsOpen}
         settings={settings}
+        roster={rosterState}
+        focusRoster={isOpenRosterQuery}
         onChange={setSettings}
         onClose={() => setSettingsOpen(false)}
       />

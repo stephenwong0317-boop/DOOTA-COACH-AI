@@ -7,9 +7,32 @@ import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
 import {
   analyzeMinimapBitmap,
+  classifyMinimapZone,
   createEmptyMinimapState,
+  type DetectedMapPoint,
   type MinimapScanResult,
 } from "./src/utils/minimapAnalyzer.ts";
+import {
+  ALL_DOTA_HEROES,
+  matchAgainstRoster,
+  normalizeDotaHeroName,
+} from "./src/utils/heroRoster.ts";
+import {
+  bgraToRgba,
+  saveAnnotatedMinimapPng,
+  saveAnnotatedTopBarPng,
+  type MinimapAnnotationMarker,
+} from "./src/utils/pngDebug.ts";
+import {
+  createEmptyRosterState,
+  detectTopBarDeadSlots,
+  evaluateGankWarnings,
+  syncRosterTrackedHeroes,
+  updateTrackedHeroes,
+  type EnemyRosterState,
+  type GankWarningEvent,
+  type MinimapHeroObservation,
+} from "./src/utils/enemyTracker.ts";
 
 dotenv.config();
 
@@ -41,6 +64,20 @@ const gsiState: GsiStateSnapshot = {
 };
 
 let minimapState: MinimapScanResult = createEmptyMinimapState("off", null);
+let rosterState: EnemyRosterState = createEmptyRosterState("Radiant", "");
+let latestGankWarnings: GankWarningEvent[] = [];
+const DEBUG_DIR = path.resolve(__dirname, "debug");
+
+function getRosterPayload() {
+  return {
+    ...rosterState,
+    gankWarnings: latestGankWarnings,
+    debugImages: {
+      topbar: fs.existsSync(path.join(DEBUG_DIR, "latest_topbar_annotated.png")),
+      minimap: fs.existsSync(path.join(DEBUG_DIR, "latest_minimap_annotated.png")),
+    },
+  };
+}
 
 const sseClients = new Set<Response>();
 
@@ -185,6 +222,7 @@ app.get("/api/gsi/stream", (req: Request, res: Response) => {
       packetCount: gsiState.packetCount,
       payload: gsiState.lastPayload,
       minimap: minimapState,
+      roster: getRosterPayload(),
     })}\n\n`
   );
 
@@ -256,10 +294,11 @@ app.post(
 
     const playerSide = body.playerSide === "Dire" ? "Dire" : "Radiant";
     const isDemoMode = Boolean(body.isDemoMode);
+    const knownDeadFromRoster = rosterState.tracked.filter((t) => t.dead).length;
     const knownDeadEnemies =
       typeof body.knownDeadEnemies === "number" && Number.isFinite(body.knownDeadEnemies)
         ? body.knownDeadEnemies
-        : 0;
+        : knownDeadFromRoster;
 
     const result = analyzeMinimapBitmap({
       width,
@@ -271,6 +310,13 @@ app.post(
       knownDeadEnemies,
     });
 
+    if (!isDemoMode && result.status === "reading" && rosterState.heroes.length > 0) {
+      rosterState = updateTrackedHeroes(rosterState, [], null, Date.now());
+      latestGankWarnings = evaluateGankWarnings(rosterState, result.playerPos, result.playerZone, playerSide);
+      result.gankWarnings = latestGankWarnings;
+      broadcastSse("roster", getRosterPayload());
+    }
+
     minimapState = result;
     broadcastSse("minimap", minimapState);
     res.status(result.status === "error" ? 422 : 200).json(minimapState);
@@ -279,6 +325,472 @@ app.post(
 
 app.get("/api/minimap/status", (_req: Request, res: Response) => {
   res.json(minimapState);
+});
+
+// ---- Enemy Roster, Vision Identification, Dead Detection & Debug Screenshots ----
+
+app.get("/api/roster/status", (_req: Request, res: Response) => {
+  res.json(getRosterPayload());
+});
+
+app.post("/api/roster/reset", (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const playerSide = body.playerSide === "Dire" ? "Dire" : rosterState.playerSide;
+  const matchKey = safeString(body.matchKey, 120);
+  rosterState = createEmptyRosterState(playerSide, matchKey);
+  latestGankWarnings = [];
+  broadcastSse("roster", getRosterPayload());
+  res.json(getRosterPayload());
+});
+
+app.post("/api/roster/manual", (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawHeroes = Array.isArray(body.heroes) ? body.heroes : [];
+  const normalized: string[] = [];
+  const invalid: string[] = [];
+
+  for (const item of rawHeroes.slice(0, 5)) {
+    const rawName = safeString(item, 60);
+    if (!rawName) continue;
+    const canon = normalizeDotaHeroName(rawName);
+    if (!canon) {
+      invalid.push(rawName);
+    } else if (!normalized.includes(canon)) {
+      normalized.push(canon);
+    }
+  }
+
+  if (invalid.length > 0) {
+    res.status(400).json({ error: `Unrecognized hero name(s): ${invalid.join(", ")}` });
+    return;
+  }
+
+  const playerSide = body.playerSide === "Dire" ? "Dire" : body.playerSide === "Radiant" ? "Radiant" : rosterState.playerSide;
+  rosterState = syncRosterTrackedHeroes({
+    ...rosterState,
+    playerSide,
+    enemySide: playerSide === "Radiant" ? "Dire" : "Radiant",
+    heroes: normalized.slice(0, 5),
+    source: "manual",
+    lastError: null,
+    announced: false, // announce updated roster once
+  });
+  latestGankWarnings = [];
+  broadcastSse("roster", getRosterPayload());
+  res.json(getRosterPayload());
+});
+
+// Serves the latest annotated debug screenshots strictly from an allowlist
+app.get("/api/debug/image/:kind", (req: Request, res: Response) => {
+  const kind = req.params.kind;
+  const fileName =
+    kind === "topbar"
+      ? "latest_topbar_annotated.png"
+      : kind === "minimap"
+      ? "latest_minimap_annotated.png"
+      : null;
+
+  if (!fileName) {
+    res.status(400).json({ error: "Invalid debug image kind" });
+    return;
+  }
+
+  const fullPath = path.join(DEBUG_DIR, fileName);
+  if (!fs.existsSync(fullPath)) {
+    res.status(404).json({ error: "No screenshot saved yet." });
+    return;
+  }
+
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Content-Type", "image/png");
+  res.sendFile(fullPath);
+});
+
+// Identifies the 5 enemy hero portraits from the top bar using Gemini Vision + local dead-slot check
+app.post(
+  "/api/vision/identify-roster",
+  express.json({ limit: "6mb" }),
+  async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const playerSide = body.playerSide === "Dire" ? "Dire" : "Radiant";
+    const enemySide = playerSide === "Radiant" ? "Dire" : "Radiant";
+    const matchKey = safeString(body.matchKey, 120);
+    const isDemoMode = Boolean(body.isDemoMode);
+    const shouldReset = Boolean(body.reset);
+
+    if (shouldReset || (matchKey && matchKey !== rosterState.matchKey)) {
+      rosterState = createEmptyRosterState(playerSide, matchKey);
+      latestGankWarnings = [];
+    } else {
+      rosterState.playerSide = playerSide;
+      rosterState.enemySide = enemySide;
+    }
+
+    const rawWidth = Math.floor(safeNumber(body.rawWidth, 0));
+    const rawHeight = Math.floor(safeNumber(body.rawHeight, 0));
+    const rawFormat = body.rawFormat === "rgba" ? "rgba" : "bgra";
+    const rawBase64 = typeof body.rawBase64 === "string" ? body.rawBase64 : "";
+    const pngBase64 = typeof body.pngBase64 === "string" ? body.pngBase64 : "";
+
+    let deadSlotsResult: ReturnType<typeof detectTopBarDeadSlots> | null = null;
+    let rgbaBuf: Buffer | null = null;
+
+    if (rawBase64 && rawWidth >= 100 && rawHeight >= 20 && rawWidth <= 1024 && rawHeight <= 256) {
+      const rawBuf = Buffer.from(rawBase64, "base64");
+      if (rawBuf.length >= rawWidth * rawHeight * 4) {
+        deadSlotsResult = detectTopBarDeadSlots(rawBuf, rawWidth, rawHeight, rawFormat);
+        rosterState.deadDetectionSupported = deadSlotsResult.supported;
+        rosterState.deadDetectionNote = deadSlotsResult.note;
+        rgbaBuf = rawFormat === "bgra" ? bgraToRgba(rawBuf.subarray(0, rawWidth * rawHeight * 4)) : rawBuf.subarray(0, rawWidth * rawHeight * 4);
+      }
+    }
+
+    const slotNames: string[] = Array.from({ length: 5 }, (_, i) => rosterState.heroes[i] || "?");
+
+    if (!rosterState.complete && !isDemoMode) {
+      rosterState.retryCount += 1;
+      rosterState.lastAttemptAtMs = Date.now();
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        rosterState.lastError = "GEMINI_API_KEY not set in .env — using manual roster fallback.";
+      } else if (!pngBase64) {
+        rosterState.lastError = "Missing top hero bar PNG image.";
+      } else {
+        try {
+          const prompt = [
+            `This image shows the 5 ${enemySide} team hero portraits from the top bar of a Dota 2 match, ordered left to right (slot 0 to slot 4).`,
+            `Identify each of the 5 Dota 2 hero portraits using official Dota 2 hero names.`,
+            `If a portrait is obscured, blank, or you are unsure, return "unknown" with confidence 0.`,
+            `Do NOT invent heroes. Only use exact canonical Dota 2 hero names.`,
+          ].join("\n");
+
+          const interaction = await ai.interactions.create({
+            model: "gemini-helium",
+            store: false,
+            generation_config: { thinking_level: "low" },
+            input: [
+              {
+                type: "image",
+                mime_type: "image/png",
+                data: pngBase64,
+              },
+              {
+                type: "text",
+                text: prompt,
+              },
+            ],
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: {
+                type: "object",
+                properties: {
+                  slots: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        slot: { type: "number" },
+                        hero: { type: "string" },
+                        confidence: { type: "number" },
+                      },
+                      required: ["slot", "hero", "confidence"],
+                    },
+                  },
+                },
+                required: ["slots"],
+              },
+            },
+          });
+
+          const rawText = interaction.output_text?.trim() || "";
+          if (!rawText) {
+            throw new Error("Empty response from Gemini vision API.");
+          }
+
+          const parsed = JSON.parse(rawText) as {
+            slots?: Array<{ slot: number; hero: string; confidence: number }>;
+          };
+          const confirmed = [...rosterState.heroes];
+          const entries = Array.isArray(parsed.slots) ? parsed.slots : [];
+
+          for (const entry of entries) {
+            const slotIdx = Math.floor(safeNumber(entry.slot, -1));
+            const conf = safeNumber(entry.confidence, 0);
+            const rawName = safeString(entry.hero, 60);
+            if (!rawName || rawName.toLowerCase() === "unknown" || conf < 0.65) {
+              continue;
+            }
+            const canon = normalizeDotaHeroName(rawName);
+            if (!canon) continue;
+            if (slotIdx >= 0 && slotIdx < 5) {
+              slotNames[slotIdx] = canon;
+            }
+            if (!confirmed.includes(canon) && confirmed.length < 5) {
+              confirmed.push(canon);
+            }
+          }
+
+          rosterState = syncRosterTrackedHeroes({
+            ...rosterState,
+            heroes: confirmed.slice(0, 5),
+            source: confirmed.length > 0 ? "gemini" : rosterState.source,
+            lastError: confirmed.length === 5 ? null : `Identified ${confirmed.length}/5 enemies — retrying...`,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Failed to identify enemy roster.";
+          rosterState.lastError = message.slice(0, 200);
+          console.error("Vision roster error:", message);
+        }
+      }
+    }
+
+    // Save annotated top-bar screenshot for user inspection
+    if (rgbaBuf) {
+      try {
+        saveAnnotatedTopBarPng(
+          rgbaBuf,
+          rawWidth,
+          rawHeight,
+          Array.from({ length: 5 }, (_, i) => ({
+            name: rosterState.heroes[i] || slotNames[i] || "?",
+            dead: deadSlotsResult?.slots[i]?.dead ?? false,
+            xFrac: i / 5,
+            wFrac: 1 / 5,
+          })),
+          path.join(DEBUG_DIR, "latest_topbar_annotated.png")
+        );
+      } catch (err) {
+        console.warn("Could not save annotated top bar PNG:", err);
+      }
+    }
+
+    // Update dead flags if we have tracked heroes
+    if (deadSlotsResult && rosterState.tracked.length > 0) {
+      rosterState = updateTrackedHeroes(rosterState, [], deadSlotsResult.slots, Date.now());
+    }
+
+    broadcastSse("roster", getRosterPayload());
+    res.json(getRosterPayload());
+  }
+);
+
+// Analyzes the cropped minimap (fast local bitmap + optional throttled Gemini hero matching restricted to the 5 roster heroes)
+app.post(
+  "/api/vision/identify-minimap",
+  express.json({ limit: "6mb" }),
+  async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const playerSide = body.playerSide === "Dire" ? "Dire" : "Radiant";
+    const isDemoMode = Boolean(body.isDemoMode);
+    const runVision = Boolean(body.runVision);
+
+    const width = Math.floor(safeNumber(body.width, 0));
+    const height = Math.floor(safeNumber(body.height, 0));
+    const format = body.format === "rgba" ? "rgba" : "bgra";
+    const dataBase64 = typeof body.dataBase64 === "string" ? body.dataBase64 : "";
+    const pngBase64 = typeof body.pngBase64 === "string" ? body.pngBase64 : "";
+
+    if (!dataBase64 || width < 32 || height < 32 || width > 512 || height > 512) {
+      res.status(400).json({ error: "Invalid minimap image payload" });
+      return;
+    }
+
+    // Optional zero-API dead-hero slot update from enemy top-bar raw bitmap
+    let deadSlots: Array<{ dead: boolean; deadConfidence: "likely_dead" | "alive" | "unknown" }> | null = null;
+    const tbBase64 = typeof body.topBarRawBase64 === "string" ? body.topBarRawBase64 : "";
+    const tbW = Math.floor(safeNumber(body.topBarRawWidth, 0));
+    const tbH = Math.floor(safeNumber(body.topBarRawHeight, 0));
+    const tbFmt = body.topBarRawFormat === "rgba" ? "rgba" : "bgra";
+    if (tbBase64 && tbW >= 100 && tbH >= 20 && tbW <= 1024 && tbH <= 256) {
+      const tbBuf = Buffer.from(tbBase64, "base64");
+      if (tbBuf.length >= tbW * tbH * 4) {
+        const deadRes = detectTopBarDeadSlots(tbBuf, tbW, tbH, tbFmt);
+        rosterState.deadDetectionSupported = deadRes.supported;
+        rosterState.deadDetectionNote = deadRes.note;
+        deadSlots = deadRes.slots;
+      }
+    }
+
+    const knownDeadCount = deadSlots
+      ? deadSlots.filter((s) => s.dead).length
+      : rosterState.tracked.filter((t) => t.dead).length;
+
+    const result = analyzeMinimapBitmap({
+      width,
+      height,
+      format,
+      dataBase64,
+      playerSide,
+      isDemoMode,
+      knownDeadEnemies: knownDeadCount,
+    });
+
+    const observations: MinimapHeroObservation[] = [];
+
+    if (!isDemoMode && result.status === "reading" && runVision && rosterState.heroes.length > 0 && pngBase64) {
+      const ai = getGeminiClient();
+      if (ai) {
+        try {
+          const allowedList = rosterState.heroes.join(", ");
+          const prompt = [
+            `This is a cropped Dota 2 minimap (${playerSide} player perspective).`,
+            `The ONLY possible enemy heroes in this match are: ${allowedList}.`,
+            `List each visible ENEMY hero icon on the minimap with normalized coordinates x,y (0..1 from top-left).`,
+            `Ignore lane creeps, neutrals, towers, barracks, wards, pings, and allied green icons.`,
+            `Only assign a hero name from [${allowedList}] if you are clearly confident (>= 0.72). Otherwise return hero="enemy". Never guess a name.`,
+          ].join("\n");
+
+          const interaction = await ai.interactions.create({
+            model: "gemini-helium",
+            store: false,
+            generation_config: { thinking_level: "low" },
+            input: [
+              { type: "image", mime_type: "image/png", data: pngBase64 },
+              { type: "text", text: prompt },
+            ],
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: {
+                type: "object",
+                properties: {
+                  enemies: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        hero: { type: "string" },
+                        x: { type: "number" },
+                        y: { type: "number" },
+                        confidence: { type: "number" },
+                      },
+                      required: ["hero", "x", "y", "confidence"],
+                    },
+                  },
+                },
+                required: ["enemies"],
+              },
+            },
+          });
+
+          const rawText = interaction.output_text?.trim() || "";
+          if (rawText) {
+            const parsed = JSON.parse(rawText) as {
+              enemies?: Array<{ hero: string; x: number; y: number; confidence: number }>;
+            };
+            const list = Array.isArray(parsed.enemies) ? parsed.enemies.slice(0, 5) : [];
+            const visionPoints: DetectedMapPoint[] = [];
+
+            for (const item of list) {
+              const x = Math.max(0, Math.min(1, safeNumber(item.x, -1)));
+              const y = Math.max(0, Math.min(1, safeNumber(item.y, -1)));
+              const conf = safeNumber(item.confidence, 0);
+              if (x < 0 || y < 0) continue;
+
+              // Strictly match ONLY against the 5 known enemy heroes; else "enemy"
+              const label = matchAgainstRoster(safeString(item.hero, 60), rosterState.heroes, conf, 0.72);
+              const zone = classifyMinimapZone(x, y, playerSide);
+              observations.push({ name: label, x, y, zone, confidence: conf });
+              visionPoints.push({
+                x: Number(x.toFixed(3)),
+                y: Number(y.toFixed(3)),
+                area: 25,
+                zone,
+                label,
+                confidence: conf,
+              });
+            }
+
+            if (visionPoints.length > 0) {
+              // Merge vision labels onto closest local points or use vision points directly
+              const used = new Set<number>();
+              for (const lp of result.enemyPoints) {
+                let bestIdx = -1;
+                let bestDist = 0.09;
+                for (let vi = 0; vi < visionPoints.length; vi++) {
+                  if (used.has(vi)) continue;
+                  const d = Math.hypot(visionPoints[vi].x - lp.x, visionPoints[vi].y - lp.y);
+                  if (d < bestDist) {
+                    bestDist = d;
+                    bestIdx = vi;
+                  }
+                }
+                if (bestIdx >= 0) {
+                  used.add(bestIdx);
+                  lp.label = visionPoints[bestIdx].label;
+                  lp.confidence = visionPoints[bestIdx].confidence;
+                }
+              }
+              for (let vi = 0; vi < visionPoints.length; vi++) {
+                if (!used.has(vi) && result.enemyPoints.length < 5) {
+                  result.enemyPoints.push(visionPoints[vi]);
+                }
+              }
+              result.enemiesVisible = result.enemyPoints.length;
+              result.enemiesMissing = Math.max(0, 5 - result.enemiesVisible - knownDeadCount);
+            }
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Minimap hero match failed";
+          console.error("Vision minimap error:", message);
+        }
+      }
+    }
+
+    if (!isDemoMode && result.status === "reading") {
+      rosterState = updateTrackedHeroes(rosterState, observations, deadSlots, Date.now());
+      latestGankWarnings = evaluateGankWarnings(rosterState, result.playerPos, result.playerZone, playerSide);
+      result.gankWarnings = latestGankWarnings;
+    } else if (isDemoMode) {
+      latestGankWarnings = [];
+      result.gankWarnings = [];
+    }
+
+    // Save annotated minimap PNG with detected names & ME marker for user verification
+    try {
+      const rawBuf = Buffer.from(dataBase64, "base64");
+      if (rawBuf.length >= width * height * 4) {
+        const rgbaBuf = format === "bgra" ? bgraToRgba(rawBuf.subarray(0, width * height * 4)) : rawBuf.subarray(0, width * height * 4);
+        const markers: MinimapAnnotationMarker[] = result.enemyPoints.map((p) => ({
+          x: p.x,
+          y: p.y,
+          label: (p.label || "enemy").slice(0, 10).toUpperCase(),
+          color: [235, 65, 50, 255],
+        }));
+        if (result.playerPos) {
+          markers.push({
+            x: result.playerPos.x,
+            y: result.playerPos.y,
+            label: "ME",
+            color: [255, 255, 255, 255],
+          });
+        }
+        saveAnnotatedMinimapPng(
+          rgbaBuf,
+          width,
+          height,
+          markers,
+          path.join(DEBUG_DIR, "latest_minimap_annotated.png")
+        );
+      }
+    } catch (err) {
+      console.warn("Could not save annotated minimap PNG:", err);
+    }
+
+    minimapState = result;
+    broadcastSse("minimap", minimapState);
+    broadcastSse("roster", getRosterPayload());
+    res.status(result.status === "error" ? 422 : 200).json({
+      minimap: minimapState,
+      roster: getRosterPayload(),
+    });
+  }
+);
+
+app.get("/api/heroes/list", (_req: Request, res: Response) => {
+  res.json({ heroes: ALL_DOTA_HEROES });
 });
 
 // Post-game AI coaching review via Gemini Interactions API

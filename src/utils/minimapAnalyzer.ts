@@ -1,4 +1,5 @@
 import type { Side } from "../types/dota";
+import type { GankWarningEvent, MapZone } from "./enemyTracker";
 
 export type MinimapReaderStatus = "off" | "reading" | "error";
 
@@ -6,7 +7,9 @@ export interface DetectedMapPoint {
   x: number; // normalized 0..1 (left to right)
   y: number; // normalized 0..1 (top to bottom)
   area: number;
-  zone: string;
+  zone: MapZone;
+  label?: string; // canonical hero name from enemy roster, or "enemy"
+  confidence?: number;
 }
 
 export interface MinimapScanResult {
@@ -18,6 +21,7 @@ export interface MinimapScanResult {
   playerSide: Side;
   playerPositionDetected: boolean;
   playerPos: { x: number; y: number } | null;
+  playerZone: MapZone | null;
   enemiesVisible: number;
   enemiesNearMe: number;
   enemiesMissing: number;
@@ -27,6 +31,7 @@ export interface MinimapScanResult {
   enemyZones: string[];
   primaryThreatZone: string | null;
   confidence: "none" | "low" | "medium";
+  gankWarnings?: GankWarningEvent[];
 }
 
 export interface RawBitmapInput {
@@ -49,6 +54,7 @@ export function createEmptyMinimapState(status: MinimapReaderStatus = "off", err
     playerSide: "Radiant",
     playerPositionDetected: false,
     playerPos: null,
+    playerZone: null,
     enemiesVisible: 0,
     enemiesNearMe: 0,
     enemiesMissing: 0,
@@ -58,41 +64,40 @@ export function createEmptyMinimapState(status: MinimapReaderStatus = "off", err
     enemyZones: [],
     primaryThreatZone: null,
     confidence: "none",
+    gankWarnings: [],
   };
 }
 
-export function classifyMinimapZone(x: number, y: number, playerSide: Side): string {
-  const isRadiant = playerSide === "Radiant";
-
-  // Base corners
-  if (x < 0.22 && y > 0.78) {
-    return isRadiant ? "YOUR BASE" : "THEIR BASE";
+/**
+ * Classifies a normalized minimap coordinate (x, y in 0..1) into one of the
+ * 8 exact zones: "top", "mid", "bottom", "river top", "river bottom",
+ * "Radiant jungle", "Dire jungle", or "base".
+ */
+export function classifyMinimapZone(x: number, y: number, _playerSide: Side): MapZone {
+  // Base corners (Radiant bottom-left, Dire top-right)
+  if ((x < 0.22 && y > 0.78) || (x > 0.78 && y < 0.22)) {
+    return "base";
   }
-  if (x > 0.78 && y < 0.22) {
-    return isRadiant ? "THEIR BASE" : "YOUR BASE";
+
+  // Outer lane borders (top/left = top lane, right/bottom = bottom lane)
+  if (x < 0.16 && y >= 0.08 && y <= 0.80) return "top";
+  if (y < 0.16 && x >= 0.08 && x <= 0.80) return "top";
+  if (x > 0.84 && y >= 0.20 && y <= 0.92) return "bottom";
+  if (y > 0.84 && x >= 0.20 && x <= 0.92) return "bottom";
+
+  // Mid lane around the center of the map
+  if (Math.hypot(x - 0.5, y - 0.5) <= 0.145) {
+    return "mid";
   }
 
-  // Main diagonal river (from top-left x+y ≈ 1.0)
+  // Main diagonal river (x + y ≈ 1.0), split into river top and river bottom
   const riverDist = Math.abs(x + y - 1.0);
-  if (riverDist < 0.085 && x > 0.18 && x < 0.82 && y > 0.18 && y < 0.82) {
-    if (x >= 0.28 && x <= 0.43 && y >= 0.30 && y <= 0.45) {
-      return "ROSHAN PIT";
-    }
-    return "RIVER";
+  if (riverDist < 0.08 && x > 0.18 && x < 0.82 && y > 0.18 && y < 0.82) {
+    return x < 0.5 ? "river top" : "river bottom";
   }
 
-  // Mid lane diagonal (x ≈ 1 - y, already covered) + lane borders
-  if (x < 0.15 && y >= 0.12 && y <= 0.80) return "TOP LANE";
-  if (y < 0.15 && x >= 0.12 && x <= 0.80) return "TOP LANE";
-  if (x > 0.85 && y >= 0.20 && y <= 0.88) return "BOT LANE";
-  if (y > 0.85 && x >= 0.20 && x <= 0.88) return "BOT LANE";
-
-  // Jungle sides separated by the river diagonal
-  const onRadiantSide = x + y > 1.0;
-  if (onRadiantSide) {
-    return isRadiant ? "YOUR JUNGLE" : "THEIR JUNGLE";
-  }
-  return isRadiant ? "THEIR JUNGLE" : "YOUR JUNGLE";
+  // Jungle halves separated by the river diagonal
+  return x + y > 1.0 ? "Radiant jungle" : "Dire jungle";
 }
 
 interface BlobCandidate {
@@ -110,7 +115,8 @@ function findConnectedBlobs(
   width: number,
   height: number,
   minArea: number,
-  maxArea: number
+  maxArea: number,
+  minFillRatio = 0.30
 ): BlobCandidate[] {
   const visited = new Uint8Array(width * height);
   const blobs: BlobCandidate[] = [];
@@ -168,8 +174,9 @@ function findConnectedBlobs(
         const boxW = maxX - minX + 1;
         const boxH = maxY - minY + 1;
         const aspect = Math.max(boxW, boxH) / Math.max(1, Math.min(boxW, boxH));
-        // Ignore thin long streaks like ping arrows or lane borders
-        if (aspect <= 3.0) {
+        const fillRatio = area / Math.max(1, boxW * boxH);
+        // Reject thin lines/arrows (aspect > 2.4) and hollow ping rings (fillRatio < 0.30)
+        if (aspect <= 2.4 && fillRatio >= minFillRatio) {
           blobs.push({ sumX, sumY, area, minX, maxX, minY, maxY });
         }
       }
@@ -181,7 +188,8 @@ function findConnectedBlobs(
 
 /**
  * Pure-JS minimap marker detector operating solely on a cropped BGRA/RGBA bitmap.
- * Uses only color-cluster geometry; never reads game memory or injects code.
+ * Filters out tiny creep dots, oversized base towers, yellow/cyan wards, and hollow ping rings.
+ * Never reads game memory or injects code.
  */
 export function analyzeMinimapBitmap(input: RawBitmapInput): MinimapScanResult {
   const width = Math.floor(input.width);
@@ -214,6 +222,13 @@ export function analyzeMinimapBitmap(input: RawBitmapInput): MinimapScanResult {
 
     brightnessSum += (r + g + b) / 3;
 
+    // Exclude yellow/gold observer wards and bright cyan/blue sentry wards or pings
+    const isYellowWard = r >= 180 && g >= 165 && b <= 90;
+    const isCyanSentry = b >= 180 && g >= 155 && r <= 110;
+    if (isYellowWard || isCyanSentry) {
+      continue;
+    }
+
     // Saturated crimson/red markers (enemy hero icons / simple-color X marks)
     if (r >= 170 && g <= 95 && b <= 95 && r - g >= 80 && r - b >= 80) {
       enemyMask[i] = 1;
@@ -239,13 +254,21 @@ export function analyzeMinimapBitmap(input: RawBitmapInput): MinimapScanResult {
   }
 
   // Scale cluster thresholds proportionally to frame size (calibrated at 160x160)
+  // Stricter minHeroArea rejects tiny lane creep dots; tighter maxHeroArea rejects towers/ancient structures
   const scaleFactor = (width * height) / (160 * 160);
-  const minHeroArea = Math.max(4, Math.round(6 * scaleFactor));
-  const maxHeroArea = Math.max(40, Math.round(320 * scaleFactor));
+  const minHeroArea = Math.max(5, Math.round(10 * scaleFactor));
+  const maxHeroArea = Math.max(40, Math.round(280 * scaleFactor));
 
-  const enemyBlobs = findConnectedBlobs(enemyMask, width, height, minHeroArea, maxHeroArea).slice(0, 5);
-  const allyBlobs = findConnectedBlobs(allyMask, width, height, minHeroArea, maxHeroArea).slice(0, 5);
-  const selfBlobs = findConnectedBlobs(selfMask, width, height, Math.max(3, Math.round(5 * scaleFactor)), Math.max(30, Math.round(180 * scaleFactor)));
+  const enemyBlobs = findConnectedBlobs(enemyMask, width, height, minHeroArea, maxHeroArea, 0.30).slice(0, 5);
+  const allyBlobs = findConnectedBlobs(allyMask, width, height, minHeroArea, maxHeroArea, 0.30).slice(0, 5);
+  const selfBlobs = findConnectedBlobs(
+    selfMask,
+    width,
+    height,
+    Math.max(4, Math.round(6 * scaleFactor)),
+    Math.max(30, Math.round(180 * scaleFactor)),
+    0.30
+  );
 
   const enemyPoints: DetectedMapPoint[] = enemyBlobs.map((b) => {
     const x = b.sumX / b.area / width;
@@ -255,6 +278,7 @@ export function analyzeMinimapBitmap(input: RawBitmapInput): MinimapScanResult {
       y: Number(y.toFixed(3)),
       area: b.area,
       zone: classifyMinimapZone(x, y, playerSide),
+      label: "enemy",
     };
   });
 
@@ -270,12 +294,16 @@ export function analyzeMinimapBitmap(input: RawBitmapInput): MinimapScanResult {
   });
 
   let playerPos: { x: number; y: number } | null = null;
+  let playerZone: MapZone | null = null;
   if (selfBlobs.length > 0) {
     const best = selfBlobs[0];
+    const px = best.sumX / best.area / width;
+    const py = best.sumY / best.area / height;
     playerPos = {
-      x: Number((best.sumX / best.area / width).toFixed(3)),
-      y: Number((best.sumY / best.area / height).toFixed(3)),
+      x: Number(px.toFixed(3)),
+      y: Number(py.toFixed(3)),
     };
+    playerZone = classifyMinimapZone(px, py, playerSide);
   }
 
   let enemiesNearMe = 0;
@@ -318,6 +346,7 @@ export function analyzeMinimapBitmap(input: RawBitmapInput): MinimapScanResult {
     playerSide,
     playerPositionDetected: playerPos !== null,
     playerPos,
+    playerZone,
     enemiesVisible,
     enemiesNearMe: isDemo ? 0 : enemiesNearMe,
     enemiesMissing,
@@ -327,5 +356,6 @@ export function analyzeMinimapBitmap(input: RawBitmapInput): MinimapScanResult {
     enemyZones: isDemo ? [] : enemyZones,
     primaryThreatZone: isDemo ? null : primaryThreatZone,
     confidence: isDemo ? "none" : confidence,
+    gankWarnings: [],
   };
 }
