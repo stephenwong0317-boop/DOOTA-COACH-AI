@@ -5,6 +5,11 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
+import {
+  analyzeMinimapBitmap,
+  createEmptyMinimapState,
+  type MinimapScanResult,
+} from "./src/utils/minimapAnalyzer.ts";
 
 dotenv.config();
 
@@ -34,6 +39,8 @@ const gsiState: GsiStateSnapshot = {
   lastAuthTokenValid: true,
   lastRejectedReason: null,
 };
+
+let minimapState: MinimapScanResult = createEmptyMinimapState("off", null);
 
 const sseClients = new Set<Response>();
 
@@ -177,6 +184,7 @@ app.get("/api/gsi/stream", (req: Request, res: Response) => {
       lastPacketAt: gsiState.lastPacketAt,
       packetCount: gsiState.packetCount,
       payload: gsiState.lastPayload,
+      minimap: minimapState,
     })}\n\n`
   );
 
@@ -209,6 +217,68 @@ app.get("/api/gsi/config", (req: Request, res: Response) => {
     'attachment; filename="gamestate_integration_personal_coach.cfg"'
   );
   res.send(configText);
+});
+
+// Minimap screenshot analysis endpoint (receives cropped BGRA/RGBA bitmap from Electron desktopCapturer)
+app.post(
+  "/api/minimap/scan",
+  express.json({ limit: "2mb" }),
+  (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      res.status(400).json({ error: "Invalid minimap scan payload" });
+      return;
+    }
+
+    // Status-only update from main-process minimap reader (off / error / reading heartbeat)
+    if (typeof body.status === "string" && typeof body.dataBase64 !== "string") {
+      const nextStatus =
+        body.status === "reading" ? "reading" : body.status === "error" ? "error" : "off";
+      const errText =
+        typeof body.error === "string" && body.error.trim().length > 0
+          ? body.error.trim().slice(0, 300)
+          : null;
+      minimapState = createEmptyMinimapState(nextStatus, errText);
+      broadcastSse("minimap", minimapState);
+      res.status(200).json(minimapState);
+      return;
+    }
+
+    const width = Number(body.width);
+    const height = Number(body.height);
+    const format = body.format === "rgba" ? "rgba" : "bgra";
+    const dataBase64 = typeof body.dataBase64 === "string" ? body.dataBase64 : "";
+
+    if (!dataBase64 || !Number.isFinite(width) || !Number.isFinite(height)) {
+      res.status(400).json({ error: "Missing width, height, or dataBase64 bitmap" });
+      return;
+    }
+
+    const playerSide = body.playerSide === "Dire" ? "Dire" : "Radiant";
+    const isDemoMode = Boolean(body.isDemoMode);
+    const knownDeadEnemies =
+      typeof body.knownDeadEnemies === "number" && Number.isFinite(body.knownDeadEnemies)
+        ? body.knownDeadEnemies
+        : 0;
+
+    const result = analyzeMinimapBitmap({
+      width,
+      height,
+      format,
+      dataBase64,
+      playerSide,
+      isDemoMode,
+      knownDeadEnemies,
+    });
+
+    minimapState = result;
+    broadcastSse("minimap", minimapState);
+    res.status(result.status === "error" ? 422 : 200).json(minimapState);
+  }
+);
+
+app.get("/api/minimap/status", (_req: Request, res: Response) => {
+  res.json(minimapState);
 });
 
 // Post-game AI coaching review via Gemini Interactions API

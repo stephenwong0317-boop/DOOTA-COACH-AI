@@ -105,6 +105,8 @@ export interface LiveMatchState {
   kills: number;
   deaths: number;
   assists: number;
+  allyScore: number | null;
+  enemyScore: number | null;
   lastHits: number;
   denies: number;
   gpm: number;
@@ -209,4 +211,45 @@ export interface GsiStatusInfo {
   lastAuthTokenValid: boolean;
   hasPayload: boolean;
   lastRejectedReason?: string | null;
+}
+
+export interface DesktopPrefs {
+  voiceEnabled: boolean;
+  voiceLanguage: VoiceLanguage;
+  minimapCorner: "bottom-left" | "bottom-right";
+}
+
+export interface DesktopMinimapStatus {
+  enabled: boolean;
+  status: "off" | "reading" | "error";
+  error: string | null;
+  corner?: "bottom-left" | "bottom-right";
+  lastScanAt?: number | null;
+}
+
+export interface DesktopTestCalloutPayload {
+  headline: string;
+  tone: "danger" | "warning" | "positive";
+  durationMs?: number;
+  speak?: boolean;
+}
+
+declare global {
+  interface Window {
+    dotaCoachDesktop?: {
+      isDesktop: boolean;
+      setClickThrough: (ignore: boolean) => Promise<boolean>;
+      toggleOverlay: () => Promise<boolean>;
+      toggleMinimap: () => Promise<boolean>;
+      getMinimapStatus: () => Promise<DesktopMinimapStatus>;
+      getPrefs: () => Promise<DesktopPrefs>;
+      openDashboard: () => Promise<boolean>;
+      triggerTestCallout: () => Promise<boolean>;
+      installGsiConfig: (endpointUrl?: string) => Promise<unknown>;
+      getDotaGsiPaths: () => Promise<string[]>;
+      onPrefsUpdated: (cb: (prefs: DesktopPrefs) => void) => () => void;
+      onMinimapStatusUpdated: (cb: (status: DesktopMinimapStatus) => void) => () => void;
+      onTestCallout: (cb: (payload: DesktopTestCalloutPayload) => void) => () => void;
+    };
+  }
 }

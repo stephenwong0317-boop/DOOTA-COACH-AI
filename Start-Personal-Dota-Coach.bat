@@ -1,5 +1,5 @@
 @echo off
-title Personal Dota Coach Launcher
+title Personal Dota Coach
 cd /d "%~dp0"
 
 where node >nul 2>nul
@@ -29,11 +29,15 @@ if not exist "node_modules\electron" (
   )
 )
 
-if not exist "dist\index.html" (
-  echo Building Personal Dota Coach ^(first time only^)...
-  call npm run build
+echo Building Personal Dota Coach...
+call npm run build
+if %ERRORLEVEL% neq 0 (
+  echo Build failed. Please inspect the error above.
+  pause
+  exit /b 1
 )
 
-echo Launching Personal Dota Coach...
-start "" npm run app
+echo Starting Personal Dota Coach in the system tray...
+echo Overlay hotkey: F9  ^|  Minimap reader hotkey: Ctrl+Shift+M
+start "" /b npm run app
 exit /b 0

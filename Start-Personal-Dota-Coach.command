@@ -18,10 +18,8 @@ if [ ! -d "node_modules/electron" ]; then
   npm install -D electron electron-builder
 fi
 
-if [ ! -f "dist/index.html" ]; then
-  echo "Building Personal Dota Coach (first time only)..."
-  npm run build
-fi
+echo "Building Personal Dota Coach..."
+npm run build
 
-echo "Launching Personal Dota Coach..."
+echo "Starting Personal Dota Coach in the tray (F9 overlay, Ctrl+Shift+M minimap reader)..."
 npm run app

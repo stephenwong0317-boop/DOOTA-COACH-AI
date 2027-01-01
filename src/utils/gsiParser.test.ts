@@ -65,7 +65,7 @@ describe("parseValveGsiPayload — Demo Hero & mock separation", () => {
     // Zero leaked mock enemies, zero fake missing warnings, zero leaked Juggernaut/sim stats
     assert.equal(parsed.enemyDataAvailable, false);
     assert.equal(parsed.enemies.length, 0);
-    assert.equal(parsed.enemyInfoMessage, "Enemy information unavailable (Demo Hero mode)");
+    assert.equal(parsed.enemyInfoMessage, null);
     assert.equal(parsed.roshanDeathTimeSec, null);
     assert.equal(parsed.aegisExpireTimeSec, null);
     assert.equal(parsed.gpm, 0);
@@ -85,7 +85,7 @@ describe("parseValveGsiPayload — Demo Hero & mock separation", () => {
     assert.equal(parsed.isDemoMode, false);
     assert.equal(parsed.enemyDataAvailable, false);
     assert.equal(parsed.enemies.length, 0);
-    assert.equal(parsed.enemyInfoMessage, "Enemy information unavailable");
+    assert.equal(parsed.enemyInfoMessage, null);
     assert.equal(parsed.gpm, 644);
     assert.equal(parsed.netWorth, 15890);
 
@@ -103,17 +103,13 @@ describe("computeWarnings, computeDeathRiskPct, and generateContextualCallout", 
     assert.equal(computeDeathRiskPct(demoState), null);
 
     const enCallout = generateContextualCallout(demoState, "en-US", 0);
-    assert.equal(enCallout.riskPct, undefined);
-    assert.match(enCallout.headline, /demo hero/i);
-    assert.doesNotMatch(enCallout.headline, /puck|axe|spirit breaker/i);
+    assert.equal(enCallout, null);
 
     const tlCallout = generateContextualCallout(demoState, "fil-PH", 0);
-    assert.equal(tlCallout.riskPct, undefined);
-    assert.match(tlCallout.headline, /demo hero/i);
-    assert.doesNotMatch(tlCallout.headline, /puck|axe|spirit breaker/i);
+    assert.equal(tlCallout, null);
   });
 
-  it("never reports fake death risk or hardcoded enemy names when live GSI lacks enemy info", () => {
+  it("never reports fake death risk, hardcoded enemy names, or unavailable messages when live GSI lacks enemy info", () => {
     const liveState = parseValveGsiPayload(
       buildSampleGsiPayload("npc_dota_hero_ember_spirit", 120),
       createSimulatedState()
@@ -123,12 +119,7 @@ describe("computeWarnings, computeDeathRiskPct, and generateContextualCallout", 
 
     for (let i = 0; i < 4; i++) {
       const callout = generateContextualCallout(liveState, "en-US", i);
-      assert.equal(callout.riskPct, undefined);
-      assert.doesNotMatch(
-        callout.headline,
-        /puck|axe|spirit breaker|enemy mid and offlane|missing/i
-      );
-      assert.match(callout.headline, /enemy information unavailable/i);
+      assert.equal(callout, null);
     }
   });
 

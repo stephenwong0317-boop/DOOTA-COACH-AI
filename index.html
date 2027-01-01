@@ -12,8 +12,13 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      if (new URLSearchParams(window.location.search).get("mode") === "overlay") {
+        document.documentElement.classList.add("overlay-mode");
+      }
+    </script>
   </head>
-  <body class="bg-[#0B0D11] text-[#E6EBF2] antialiased selection:bg-[#D9412C]/30 selection:text-white">
+  <body class="text-[#E6EBF2] antialiased selection:bg-[#D9412C]/30 selection:text-white">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

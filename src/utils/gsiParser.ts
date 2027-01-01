@@ -273,6 +273,8 @@ export function createSimulatedState(role: RolePosition = "Pos 1 Carry"): LiveMa
     kills: 6,
     deaths: 2,
     assists: 7,
+    allyScore: 18,
+    enemyScore: 14,
     lastHits: 194,
     denies: 14,
     gpm: 605,
@@ -382,7 +384,7 @@ function createCleanGsiBase(): LiveMatchState {
     customGameName: "",
     isDemoMode: false,
     enemyDataAvailable: false,
-    enemyInfoMessage: "Enemy information unavailable",
+    enemyInfoMessage: null,
     heroName: "Unknown Hero",
     heroLevel: 0,
     side: "Radiant",
@@ -395,6 +397,8 @@ function createCleanGsiBase(): LiveMatchState {
     kills: 0,
     deaths: 0,
     assists: 0,
+    allyScore: null,
+    enemyScore: null,
     lastHits: 0,
     denies: 0,
     gpm: 0,
@@ -458,11 +462,7 @@ export function parseValveGsiPayload(
 
   const enemyDataAvailable = hasUsableEnemyVisibilityData(payload, isDemoMode);
   const enemies: EnemyHeroLive[] = enemyDataAvailable ? base.enemies : [];
-  const enemyInfoMessage = isDemoMode
-    ? "Enemy information unavailable (Demo Hero mode)"
-    : enemyDataAvailable
-    ? null
-    : "Enemy information unavailable";
+  const enemyInfoMessage = null;
 
   const clockTime =
     typeof map.clock_time === "number"
@@ -541,6 +541,18 @@ export function parseValveGsiPayload(
     kills: typeof player.kills === "number" ? player.kills : base.kills,
     deaths: typeof player.deaths === "number" ? player.deaths : base.deaths,
     assists: typeof player.assists === "number" ? player.assists : base.assists,
+    allyScore:
+      typeof map.radiant_score === "number" && typeof map.dire_score === "number"
+        ? teamName === "Dire"
+          ? map.dire_score
+          : map.radiant_score
+        : base.allyScore,
+    enemyScore:
+      typeof map.radiant_score === "number" && typeof map.dire_score === "number"
+        ? teamName === "Dire"
+          ? map.radiant_score
+          : map.dire_score
+        : base.enemyScore,
     lastHits: typeof player.last_hits === "number" ? player.last_hits : base.lastHits,
     denies: typeof player.denies === "number" ? player.denies : base.denies,
     gpm: typeof player.gpm === "number" ? player.gpm : base.gpm,

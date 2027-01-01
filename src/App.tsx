@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import DraftHelperView from "./components/DraftHelperView";
 import GsiSetupView from "./components/GsiSetupView";
+import LiveCoachCaption, { type LiveCalloutMessage } from "./components/LiveCoachCaption";
 import LiveOverlayView from "./components/LiveOverlayView";
 import MatchHistoryView from "./components/MatchHistoryView";
 import PostGameReviewView from "./components/PostGameReviewView";
@@ -15,15 +16,22 @@ import type {
   MatchRecord,
 } from "./types/dota";
 import {
+  createCalloutTracker,
+  evaluateCoachCallout,
+  generateContextualCallout,
+} from "./utils/autoCalloutEngine";
+import {
   computeWarnings,
   createSimulatedState,
   parseValveGsiPayload,
   tickSimulation,
 } from "./utils/gsiParser";
+import {
+  createEmptyMinimapState,
+  type MinimapScanResult,
+} from "./utils/minimapAnalyzer";
 import { formatClock } from "./utils/timers";
 import { speakCoachLine, VOICE_PHRASES } from "./utils/voiceCoach";
-import type { LiveCalloutMessage } from "./components/LiveCoachCaption";
-import { generateContextualCallout } from "./utils/autoCalloutEngine";
 
 const STORAGE_SETTINGS_KEY = "personal_dota_coach_settings_v1";
 const STORAGE_HISTORY_KEY = "personal_dota_coach_history_v1";
@@ -71,22 +79,66 @@ export default function App() {
     new URLSearchParams(window.location.search).get("mode") === "overlay";
 
   const [activeTab, setActiveTab] = useState<AppTab>("overlay");
-  const [settings, setSettings] = useState<CoachSettings>(() => loadStoredSettings());
+  const [settings, setSettings] = useState<CoachSettings>(() => {
+    const base = loadStoredSettings();
+    return isElectronOverlayQuery ? { ...base, voiceEnabled: true, autoCallouts: true } : base;
+  });
   const [matches, setMatches] = useState<MatchRecord[]>(() => loadStoredHistory());
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(
     () => loadStoredHistory()[0]?.id || null
   );
   const [liveState, setLiveState] = useState<LiveMatchState>(() =>
-    createSimulatedState(loadStoredSettings().role)
+    isElectronOverlayQuery
+      ? {
+          ...createSimulatedState(loadStoredSettings().role),
+          source: "gsi",
+          enemies: [],
+          enemyDataAvailable: false,
+          enemyInfoMessage: "Waiting for Dota 2 GSI",
+          isDemoMode: false,
+          allyScore: null,
+          enemyScore: null,
+          roshanDeathTimeSec: null,
+          aegisExpireTimeSec: null,
+          warnings: [],
+          events: [],
+          recommendedItems: [],
+          currentItems: [],
+          heroName: "Waiting for Dota 2",
+          heroLevel: 0,
+          hp: 0,
+          maxHp: 0,
+          gameTimeSec: 0,
+          gpm: 0,
+          xpm: 0,
+          netWorth: 0,
+          gold: 0,
+          lastHits: 0,
+          denies: 0,
+          kills: 0,
+          deaths: 0,
+          assists: 0,
+        }
+      : createSimulatedState(loadStoredSettings().role)
   );
-  const [simRunning, setSimRunning] = useState(true);
+  const [minimapState, setMinimapState] = useState<MinimapScanResult>(() =>
+    createEmptyMinimapState("off", null)
+  );
+  const isOpenSettingsQuery =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("open") === "settings";
+
+  const [simRunning, setSimRunning] = useState(!isElectronOverlayQuery);
   const [overlayFullMode, setOverlayFullMode] = useState(isElectronOverlayQuery);
   const [hudHidden, setHudHidden] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(!isElectronOverlayQuery && isOpenSettingsQuery);
   const [activeCallout, setActiveCallout] = useState<LiveCalloutMessage | null>(null);
   const calloutIndexRef = useRef(0);
+  const calloutTrackerRef = useRef(createCalloutTracker());
   const liveStateRef = useRef(liveState);
   liveStateRef.current = liveState;
+  const minimapStateRef = useRef(minimapState);
+  minimapStateRef.current = minimapState;
   const [gsiStatus, setGsiStatus] = useState<GsiStatusInfo>({
     connected: false,
     lastPacketAt: null,
@@ -98,14 +150,77 @@ export default function App() {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
-  // Persist settings locally
+  // Apply transparent window class strictly in ?mode=overlay
   useEffect(() => {
+    if (!isElectronOverlayQuery) return;
+    document.documentElement.classList.add("overlay-mode");
+    return () => {
+      document.documentElement.classList.remove("overlay-mode");
+    };
+  }, [isElectronOverlayQuery]);
+
+  // Sync preferences & minimap errors from Electron tray menu
+  useEffect(() => {
+    const bridge = window.dotaCoachDesktop;
+    if (!bridge) return;
+
+    void bridge.getPrefs?.().then((prefs) => {
+      if (prefs) {
+        setSettings((prev) => ({
+          ...prev,
+          voiceEnabled: prefs.voiceEnabled,
+          voiceLanguage: prefs.voiceLanguage,
+        }));
+      }
+    });
+
+    const offPrefs = bridge.onPrefsUpdated?.((prefs) => {
+      setSettings((prev) => ({
+        ...prev,
+        voiceEnabled: prefs.voiceEnabled,
+        voiceLanguage: prefs.voiceLanguage,
+      }));
+    });
+
+    const offMinimap = bridge.onMinimapStatusUpdated?.((status) => {
+      setMinimapState((prev) => ({
+        ...prev,
+        status: status.status,
+        error: status.error,
+      }));
+    });
+
+    const offTestCallout = bridge.onTestCallout?.((payload) => {
+      if (!isElectronOverlayQuery) return;
+      const msg: LiveCalloutMessage = {
+        id: `test-${Date.now()}`,
+        headline: payload.headline.toUpperCase(),
+        tone: payload.tone || "warning",
+        createdAt: Date.now(),
+        durationMs: payload.durationMs || 5000,
+      };
+      setActiveCallout(msg);
+      if (payload.speak !== false && settingsRef.current.voiceEnabled) {
+        speakCoachLine(payload.headline, settingsRef.current, { force: true });
+      }
+    });
+
+    return () => {
+      offPrefs?.();
+      offMinimap?.();
+      offTestCallout?.();
+    };
+  }, [isElectronOverlayQuery]);
+
+  // Persist settings locally (dashboard mode only so overlay doesn't clobber user defaults)
+  useEffect(() => {
+    if (isElectronOverlayQuery) return;
     try {
       localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
     } catch {
       // Ignore storage quota errors
     }
-  }, [settings]);
+  }, [isElectronOverlayQuery, settings]);
 
   // Persist match history locally
   useEffect(() => {
@@ -116,19 +231,43 @@ export default function App() {
     }
   }, [matches]);
 
-  // Global hide/show hotkey (default F9)
+  // Escape exits the in-browser Banner Preview only. F9 is handled globally by Electron for the banner window.
   useEffect(() => {
+    if (isElectronOverlayQuery) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key.toUpperCase() === settingsRef.current.hideHotkey.toUpperCase()) {
+      if (e.key === "Escape" && overlayFullMode) {
+        setOverlayFullMode(false);
+        return;
+      }
+      if (!window.dotaCoachDesktop && e.key.toUpperCase() === settingsRef.current.hideHotkey.toUpperCase()) {
         e.preventDefault();
         setHudHidden((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [isElectronOverlayQuery, overlayFullMode]);
 
-  // Connect to live Valve Dota 2 GSI SSE stream from Express server
+  // Event-driven coach evaluation helper (speaks aloud only when something important changes)
+  const evaluateLiveCallout = useCallback(
+    (nextMatch: LiveMatchState, nextMinimap: MinimapScanResult) => {
+      if (!settingsRef.current.autoCallouts) return;
+      const callout = evaluateCoachCallout(
+        nextMatch,
+        nextMinimap,
+        settingsRef.current.voiceLanguage,
+        calloutTrackerRef.current
+      );
+      if (!callout) return;
+      setActiveCallout(callout);
+      if (settingsRef.current.voiceEnabled) {
+        speakCoachLine(callout.headline, settingsRef.current, { force: true });
+      }
+    },
+    []
+  );
+
+  // Connect to live Valve Dota 2 GSI + Minimap SSE stream
   useEffect(() => {
     const es = new EventSource("/api/gsi/stream");
 
@@ -139,6 +278,7 @@ export default function App() {
           lastPacketAt: number | null;
           packetCount: number;
           payload: Record<string, unknown> | null;
+          minimap?: MinimapScanResult;
         };
         setGsiStatus({
           connected: data.connected,
@@ -147,8 +287,16 @@ export default function App() {
           lastAuthTokenValid: true,
           hasPayload: Boolean(data.payload),
         });
+        if (data.minimap) {
+          setMinimapState(data.minimap);
+          minimapStateRef.current = data.minimap;
+        }
         if (data.payload) {
-          setLiveState((prev) => parseValveGsiPayload(data.payload!, prev));
+          setLiveState((prev) => {
+            const parsed = parseValveGsiPayload(data.payload!, prev);
+            liveStateRef.current = parsed;
+            return parsed;
+          });
         }
       } catch {
         // Ignore malformed event
@@ -170,26 +318,40 @@ export default function App() {
           hasPayload: true,
         });
         setSimRunning(false);
-        setLiveState((prev) => parseValveGsiPayload(data.payload, prev));
+        const parsed = parseValveGsiPayload(data.payload, liveStateRef.current);
+        liveStateRef.current = parsed;
+        setLiveState(parsed);
+        evaluateLiveCallout(parsed, minimapStateRef.current);
       } catch {
         // Ignore malformed packet
+      }
+    });
+
+    es.addEventListener("minimap", (evt) => {
+      try {
+        const data = JSON.parse((evt as MessageEvent).data) as MinimapScanResult;
+        minimapStateRef.current = data;
+        setMinimapState(data);
+        if (liveStateRef.current.source === "gsi") {
+          evaluateLiveCallout(liveStateRef.current, data);
+        }
+      } catch {
+        // Ignore malformed minimap event
       }
     });
 
     return () => {
       es.close();
     };
-  }, []);
+  }, [evaluateLiveCallout]);
 
-  // Simulation tick loop (runs when not driven by live Dota 2 GSI)
+  // Simulation tick loop (dashboard preview only — NEVER runs in ?mode=overlay)
   useEffect(() => {
-    if (!simRunning || gsiStatus.connected) return;
+    if (isElectronOverlayQuery || !simRunning || gsiStatus.connected) return;
     const id = window.setInterval(() => {
       setLiveState((prev) => {
         const next = tickSimulation(prev);
         const curSettings = settingsRef.current;
-
-        // Automated Voice Coach cues
         if (curSettings.voiceEnabled) {
           const phrases = VOICE_PHRASES[curSettings.voiceLanguage];
           if (
@@ -216,37 +378,32 @@ export default function App() {
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [gsiStatus.connected, simRunning]);
+  }, [gsiStatus.connected, isElectronOverlayQuery, simRunning]);
 
   const triggerVoiceDemo = useCallback(
     (cue: "threeMissing" | "roshanSoon" | "buybackReady" | "smokeCare") => {
       const text = VOICE_PHRASES[settings.voiceLanguage][cue];
-      const canShowPreviewRisk =
-        liveStateRef.current.source === "simulation" &&
-        liveStateRef.current.enemyDataAvailable &&
-        !liveStateRef.current.isDemoMode;
       setActiveCallout({
         id: `demo-${Date.now()}`,
-        headline: text,
+        headline: text.toUpperCase(),
         tone: cue === "roshanSoon" || cue === "buybackReady" ? "warning" : "danger",
-        riskPct:
-          canShowPreviewRisk && (cue === "threeMissing" || cue === "smokeCare") ? 35 : undefined,
         createdAt: Date.now(),
-        durationMs: 6500,
+        durationMs: 5000,
       });
       speakCoachLine(text, { ...settings, voiceEnabled: true }, { force: true });
     },
     [settings]
   );
 
-  // Automatic hands-free floating caption loop (no clicking required in-game)
+  // Dashboard preview caption ONLY (never runs in ?mode=overlay)
   useEffect(() => {
-    if (!settings.autoCallouts) {
-      setActiveCallout(null);
+    if (isElectronOverlayQuery || liveState.source === "gsi" || !settings.autoCallouts) {
+      if (isElectronOverlayQuery) return;
+      if (liveState.source === "gsi") setActiveCallout(null);
       return;
     }
 
-    const pushCallout = () => {
+    const pushPreviewCallout = () => {
       const msg = generateContextualCallout(
         liveStateRef.current,
         settingsRef.current.voiceLanguage,
@@ -254,26 +411,22 @@ export default function App() {
       );
       calloutIndexRef.current += 1;
       setActiveCallout(msg);
-      if (settingsRef.current.voiceEnabled) {
-        speakCoachLine(msg.headline, settingsRef.current, {
-          key: `auto-${msg.tone}`,
-          cooldownMs: 7500,
-        });
-      }
     };
 
-    pushCallout();
-    const intervalMs = overlayFullMode ? 7500 : 10000;
-    const timer = window.setInterval(pushCallout, intervalMs);
+    pushPreviewCallout();
+    const timer = window.setInterval(pushPreviewCallout, 10000);
     return () => window.clearInterval(timer);
-  }, [
-    liveState.enemyDataAvailable,
-    liveState.isDemoMode,
-    liveState.source,
-    overlayFullMode,
-    settings.autoCallouts,
-    settings.voiceLanguage,
-  ]);
+  }, [isElectronOverlayQuery, liveState.source, settings.autoCallouts, settings.voiceLanguage]);
+
+  // PURE ELECTRON IN-GAME OVERLAY WINDOW (?mode=overlay):
+  // Only ONE small top-center callout banner. Zero header, tabs, cards, timers, buttons, images, or fake map.
+  if (isElectronOverlayQuery) {
+    return (
+      <div className="fixed inset-0 bg-transparent pointer-events-none select-none overflow-hidden">
+        <LiveCoachCaption callout={activeCallout} opacity={0.9} overlayPlacement={true} />
+      </div>
+    );
+  }
 
   const handleMarkRoshanDead = () => {
     setLiveState((prev) => {
@@ -416,12 +569,10 @@ export default function App() {
               {
                 time: formatClock(Math.max(180, liveState.gameTimeSec - 320)),
                 location: liveState.playerZone,
-                missingEnemies: missingNames.length
-                  ? missingNames
-                  : ["Enemy information unavailable"],
+                missingEnemies: missingNames,
                 cause: liveState.enemyDataAvailable
                   ? "Caught while enemies were off the minimap."
-                  : "Enemy visibility telemetry was unavailable for this match.",
+                  : "Recorded without live enemy visibility data.",
                 correction: "Reset behind tower vision or wait for team sentry before pushing wave.",
               },
             ]
@@ -442,6 +593,31 @@ export default function App() {
     }
   };
 
+  // Pure Overlay Banner Preview inside the web dashboard when user clicks "Overlay Mode"
+  if (overlayFullMode) {
+    return (
+      <div
+        onClick={() => setOverlayFullMode(false)}
+        title="Click anywhere or press Escape to exit overlay preview"
+        className="fixed inset-0 bg-[#07090D] cursor-pointer"
+      >
+        <LiveCoachCaption
+          callout={
+            activeCallout || {
+              id: "preview-static",
+              headline: "35% DEATH RISK. TWO OF THEM AHEAD IN THEIR JUNGLE. CAREFUL.",
+              tone: "danger",
+              createdAt: Date.now(),
+              durationMs: 60000,
+            }
+          }
+          opacity={settings.overlayOpacity}
+          overlayPlacement={true}
+        />
+      </div>
+    );
+  }
+
   // One-click hide-all hotkey state
   if (hudHidden) {
     return (
@@ -458,9 +634,8 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0B0D11] text-[#E6EBF2] flex flex-col">
-      {/* Top Bar Contract: Single row, 3 zones separated by gap-8 */}
+      {/* Top Bar Contract */}
       <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 lg:px-8 bg-[#0B0D11]/95 backdrop-blur-md border-b border-[#252C3A] flex items-center justify-between gap-8">
-        {/* Zone 1: Single text wordmark */}
         <button
           onClick={() => {
             setOverlayFullMode(false);
@@ -471,7 +646,6 @@ export default function App() {
           Personal Dota Coach
         </button>
 
-        {/* Zone 2: 5 concise single-line nav links */}
         <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
           {NAV_ITEMS.map((item) => {
             const active = activeTab === item.id;
@@ -494,7 +668,6 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: Primary action controls */}
         <div className="flex items-center gap-3 shrink-0">
           <button
             onClick={() => setSettingsOpen(true)}
@@ -505,11 +678,11 @@ export default function App() {
           <button
             onClick={() => {
               setActiveTab("overlay");
-              setOverlayFullMode((prev) => !prev);
+              setOverlayFullMode(true);
             }}
             className="px-4 py-2 text-xs font-medium bg-[#D9412C] hover:bg-[#C23622] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
           >
-            {overlayFullMode ? "Exit Overlay" : "Overlay Mode"}
+            Banner Preview
           </button>
         </div>
       </header>
@@ -539,6 +712,7 @@ export default function App() {
             state={liveState}
             settings={settings}
             gsiStatus={gsiStatus}
+            minimapState={minimapState}
             simRunning={simRunning}
             overlayFullMode={overlayFullMode}
             activeCallout={activeCallout}
