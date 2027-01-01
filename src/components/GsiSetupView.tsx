@@ -285,19 +285,19 @@ export default function GsiSetupView({ gsiStatus }: GsiSetupViewProps) {
 
           <div className="bg-[#12161E] border border-[#252C3A] rounded-md p-4 space-y-2">
             <h2 className="font-display text-xl font-semibold text-white">
-              Desktop Overlay Scaffold (Electron)
+              One-Click Desktop App (Windows & macOS)
             </h2>
             <p className="text-xs text-[#9AA6B8]">
-              Ready-to-run transparent, click-through overlay files live in <span className="font-mono-num text-[#E6EBF2]">/electron/</span>:
+              Electron now starts the local GSI server automatically, installs your Dota 2 config, and opens the click-through overlay in one click:
             </p>
             <ul className="space-y-1 text-xs text-[#CBD4E1] font-mono-num">
-              <li>electron/main.cjs — Always-on-top window + F9/F10 hotkeys</li>
-              <li>electron/preload.cjs — Safe context-isolated bridge</li>
-              <li>electron/install-gsi-config.cjs — Windows & macOS auto-installer</li>
+              <li>Windows: double-click Start-Personal-Dota-Coach.bat</li>
+              <li>macOS: double-click Start-Personal-Dota-Coach.command</li>
+              <li>Standalone installer: npm run dist:win / npm run dist:mac</li>
             </ul>
             <p className="pt-1 text-xs text-[#9AA6B8]">
-              Run locally with <span className="font-mono-num text-white">npm run dev</span> and{" "}
-              <span className="font-mono-num text-white">npm run electron:dev</span>.
+              Hotkeys: <span className="font-mono-num text-white">F9</span> hide/show overlay ·{" "}
+              <span className="font-mono-num text-white">F10</span> toggle click-through.
             </p>
           </div>
         </section>
