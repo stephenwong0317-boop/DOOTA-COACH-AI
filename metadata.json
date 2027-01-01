@@ -1,0 +1,6 @@
+{
+  "name": "Personal Dota Coach",
+  "description": "Free, local-first Dota 2 live overlay, Game State Integration coach, draft helper, post-game AI review, and match history tracker.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
